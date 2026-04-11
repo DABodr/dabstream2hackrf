@@ -15,6 +15,7 @@ if str(SRC_ROOT) not in sys.path:
 from dabstream2hackrf.session import (
     ETI_FRAME_BYTES,
     ETI_SYNC0,
+    ETI_SYNC1,
     SessionConfig,
     StreamSession,
     _aligned_eti_send_size,
@@ -163,11 +164,29 @@ class Eti2ZmqDecodingTests(unittest.TestCase):
     def test_extract_eti_from_zmq_frames_decodes_packed_frame_and_drops_invalid_frames(self) -> None:
         frames = [ETI_SYNC0 + bytes([index]) * (ETI_FRAME_BYTES - 4) for index in range(4)]
         packed = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
-        combined, decoded, dropped = _extract_eti_from_zmq_frames([packed, b"tail"])
+        combined, decoded, dropped, alignment = _extract_eti_from_zmq_frames(
+            [packed, b"tail"]
+        )
 
         self.assertEqual(combined, b"".join(frames))
         self.assertTrue(decoded)
         self.assertTrue(dropped)
+        self.assertEqual(alignment, ETI_FRAME_BYTES)
+
+    def test_extract_eti_from_zmq_frames_accepts_short_eti2zmq_frames(self) -> None:
+        short_frame_bytes = 2384
+        frames = [
+            sync + bytes([index]) * (short_frame_bytes - 4)
+            for index, sync in enumerate((ETI_SYNC0, ETI_SYNC1, ETI_SYNC0, ETI_SYNC1))
+        ]
+        packed = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
+
+        combined, decoded, dropped, alignment = _extract_eti_from_zmq_frames([packed])
+
+        self.assertEqual(combined, b"".join(frames))
+        self.assertTrue(decoded)
+        self.assertFalse(dropped)
+        self.assertEqual(alignment, short_frame_bytes)
 
     def test_valid_eti_stream_requires_sync_words_and_frame_alignment(self) -> None:
         valid_frame = ETI_SYNC0 + b"x" * (ETI_FRAME_BYTES - 4)
@@ -186,6 +205,12 @@ class StabilizedOutputTests(unittest.TestCase):
         self.assertEqual(
             _aligned_eti_send_size(ETI_FRAME_BYTES * 4, ETI_FRAME_BYTES * 3 + 100, 16384),
             ETI_FRAME_BYTES * 2,
+        )
+
+    def test_aligned_eti_send_size_supports_shorter_frame_alignment(self) -> None:
+        self.assertEqual(
+            _aligned_eti_send_size(2384 * 4, 2384 * 3 + 10, 16384, 2384),
+            2384 * 3,
         )
 
 

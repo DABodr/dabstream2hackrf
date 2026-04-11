@@ -306,6 +306,13 @@ def _looks_like_zmtp_greeting(chunk: bytes) -> bool:
 
 
 def _extract_eti_from_eti2zmq_payload(payload: bytes) -> bytes | None:
+    unpacked_frames = _unpack_eti2zmq_frames(payload)
+    if unpacked_frames is None:
+        return None
+    return b"".join(unpacked_frames)
+
+
+def _unpack_eti2zmq_frames(payload: bytes) -> list[bytes] | None:
     if len(payload) < ETI2ZMQ_HEADER_SIZE:
         return None
     try:
@@ -319,18 +326,18 @@ def _extract_eti_from_eti2zmq_payload(payload: bytes) -> bytes | None:
         return None
     if len(frame_lengths) != ETI2ZMQ_FRAMES_PER_MESSAGE:
         return None
-    if any(length <= 0 or length > 6144 for length in frame_lengths):
+    if any(length <= 0 or length > ETI_FRAME_BYTES for length in frame_lengths):
         return None
     expected_size = ETI2ZMQ_HEADER_SIZE + sum(frame_lengths)
     if len(payload) != expected_size:
         return None
 
-    chunks: list[bytes] = []
+    frames: list[bytes] = []
     offset = ETI2ZMQ_HEADER_SIZE
     for length in frame_lengths:
-        chunks.append(payload[offset : offset + length])
+        frames.append(payload[offset : offset + length])
         offset += length
-    return b"".join(chunks)
+    return frames
 
 
 def _describe_eti2zmq_payload(payload: bytes) -> str:
@@ -364,44 +371,56 @@ def _describe_eti2zmq_payload(payload: bytes) -> str:
 
 
 def _is_valid_eti_frame(frame: bytes) -> bool:
-    return len(frame) == ETI_FRAME_BYTES and frame[:4] in {ETI_SYNC0, ETI_SYNC1}
+    return 4 <= len(frame) <= ETI_FRAME_BYTES and frame[:4] in {ETI_SYNC0, ETI_SYNC1}
 
 
 def _is_valid_eti_stream(payload: bytes) -> bool:
-    if len(payload) == 0 or len(payload) % ETI_FRAME_BYTES != 0:
+    if len(payload) == 0:
         return False
-    return all(
-        _is_valid_eti_frame(payload[offset : offset + ETI_FRAME_BYTES])
-        for offset in range(0, len(payload), ETI_FRAME_BYTES)
-    )
+    if len(payload) <= ETI_FRAME_BYTES:
+        return _is_valid_eti_frame(payload)
+    if len(payload) % ETI_FRAME_BYTES != 0:
+        return False
+    return all(_is_valid_eti_frame(payload[offset : offset + ETI_FRAME_BYTES]) for offset in range(0, len(payload), ETI_FRAME_BYTES))
 
 
-def _extract_eti_from_zmq_frames(frames: list[bytes]) -> tuple[bytes, bool, bool]:
+def _extract_eti_from_zmq_frames(
+    frames: list[bytes],
+) -> tuple[bytes, bool, bool, int | None]:
     chunks: list[bytes] = []
     decoded_any = False
     dropped_any = False
+    alignment_bytes: int | None = None
     for frame in frames:
-        decoded = _extract_eti_from_eti2zmq_payload(frame)
-        if decoded is not None:
-            if _is_valid_eti_stream(decoded):
-                chunks.append(decoded)
+        unpacked_frames = _unpack_eti2zmq_frames(frame)
+        if unpacked_frames is not None:
+            if all(_is_valid_eti_frame(unpacked_frame) for unpacked_frame in unpacked_frames):
+                chunks.extend(unpacked_frames)
+                frame_sizes = {len(unpacked_frame) for unpacked_frame in unpacked_frames}
+                if len(frame_sizes) == 1:
+                    alignment_bytes = next(iter(frame_sizes))
             else:
                 dropped_any = True
             decoded_any = True
         elif _is_valid_eti_stream(frame):
             chunks.append(frame)
+            if len(frame) <= ETI_FRAME_BYTES:
+                alignment_bytes = len(frame)
         else:
             dropped_any = True
-    return b"".join(chunks), decoded_any, dropped_any
+    return b"".join(chunks), decoded_any, dropped_any, alignment_bytes
 
 
 def _aligned_eti_send_size(
     buffered_bytes: int,
     allowed_bytes: int,
     max_chunk_bytes: int,
+    alignment_bytes: int = ETI_FRAME_BYTES,
 ) -> int:
     max_send = min(buffered_bytes, allowed_bytes, max_chunk_bytes)
-    return (max_send // ETI_FRAME_BYTES) * ETI_FRAME_BYTES
+    if alignment_bytes <= 0:
+        return max_send
+    return (max_send // alignment_bytes) * alignment_bytes
 
 
 def _require_zmq_module():
@@ -543,6 +562,7 @@ class StabilizedOutputBuffer:
         self._send_started_at: Optional[float] = None
         self._buffering_logged = False
         self._active_logged = False
+        self._alignment_bytes = ETI_FRAME_BYTES
 
     def start(self) -> None:
         with self._condition:
@@ -558,6 +578,7 @@ class StabilizedOutputBuffer:
             self._send_started_at = None
             self._buffering_logged = False
             self._active_logged = False
+            self._alignment_bytes = ETI_FRAME_BYTES
             self._sender_thread = threading.Thread(
                 target=self._sender_loop,
                 name="stabilized-output",
@@ -593,6 +614,16 @@ class StabilizedOutputBuffer:
                 self._first_input_at = now
             self._last_input_at = now
             self._condition.notify()
+
+    def set_alignment_bytes(self, alignment_bytes: int) -> bool:
+        if alignment_bytes <= 0:
+            return False
+        with self._condition:
+            if self._alignment_bytes == alignment_bytes:
+                return False
+            self._alignment_bytes = alignment_bytes
+            self._condition.notify_all()
+        return True
 
     def _sender_loop(self) -> None:
         while True:
@@ -657,6 +688,7 @@ class StabilizedOutputBuffer:
                     len(self._buffer),
                     allowed_bytes,
                     CHUNK_SIZE,
+                    self._alignment_bytes,
                 )
                 if send_size <= 0:
                     self._condition.wait(timeout=0.01)
@@ -1331,11 +1363,20 @@ class StreamSession:
                     self.logger(
                         f"ZeroMQ source delivers {len(frames)} frames per message; they will be concatenated."
                     )
-                chunk, decoded_eti2zmq, dropped_invalid = _extract_eti_from_zmq_frames(frames)
+                chunk, decoded_eti2zmq, dropped_invalid, alignment_bytes = _extract_eti_from_zmq_frames(frames)
                 if decoded_eti2zmq and not recognized_eti2zmq_packing:
                     recognized_eti2zmq_packing = True
                     self.logger(
                         "ZeroMQ source uses eti2zmq packing; stripping message headers before relaying ETI."
+                    )
+                if (
+                    alignment_bytes is not None
+                    and self.output_buffer is not None
+                    and self.output_buffer.set_alignment_bytes(alignment_bytes)
+                ):
+                    self.logger(
+                        "Stabilized TX feed aligned to "
+                        f"{alignment_bytes}-byte ETI frames from ZeroMQ source."
                     )
                 if dropped_invalid and not warned_invalid_payload:
                     warned_invalid_payload = True
