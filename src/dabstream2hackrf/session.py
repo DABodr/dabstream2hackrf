@@ -1187,45 +1187,36 @@ class StreamSession:
         recognized_type: str,
     ) -> None:
         assert host is not None and port is not None
-        command = [self.toolchain.command("edi2eti"), f"{host}:{port}"]
-        self._set_state(f"Starting edi2eti for {host}:{port}")
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
+        process = self._start_edi2eti_process(
+            host,
+            port,
+            recognized_type=recognized_type,
         )
-        self._set_active_process(process)
-        stderr_thread = threading.Thread(
-            target=self._capture_process_logs,
-            args=(process, "edi2eti", "stderr", recognized_type),
-            name="edi2eti-stderr",
-            daemon=True,
+        self._pump_edi2eti_output(
+            process,
+            host=host,
+            port=port,
+            recognized_type=recognized_type,
         )
-        stderr_thread.start()
-        self.logger(f"Started edi2eti to receive {recognized_type} from {host}:{port}")
-        self._set_state(f"{recognized_type} stream active via edi2eti from {host}:{port}")
-        try:
-            assert process.stdout is not None
-            while not self._stop_event.is_set():
-                chunk = self._read_process_stdout_chunk(process, timeout=1.0)
-                if chunk:
-                    self._set_recognized_type(recognized_type)
-                    self._broadcast(chunk)
-                    self._add_bytes(len(chunk))
-                    continue
-                if process.poll() is not None:
-                    raise RuntimeError(f"edi2eti stopped with exit code {process.returncode}")
-                self._raise_if_source_stalled()
-        finally:
-            self._clear_active_process(process)
-            self._terminate_process(process)
 
     def _run_edi_tcp_bridge(self) -> None:
         remote_host = self.source_spec.host
         remote_port = self.source_spec.port
         assert remote_host is not None and remote_port is not None
         local_udp_port = allocate_local_udp_port()
+        receiver_ready = threading.Event()
+        edi2eti_process = self._start_edi2eti_process(
+            "127.0.0.1",
+            local_udp_port,
+            recognized_type="EDI TCP",
+            ready_event=receiver_ready,
+        )
+        if not receiver_ready.wait(timeout=1.0) and edi2eti_process.poll() is None:
+            time.sleep(0.5)
+        if edi2eti_process.poll() is not None:
+            raise RuntimeError(
+                f"edi2eti stopped with exit code {edi2eti_process.returncode}"
+            )
         command = [
             self.toolchain.command("odr-edi2edi"),
             "-P",
@@ -1257,18 +1248,76 @@ class StreamSession:
             f"Started odr-edi2edi to relay EDI TCP {remote_host}:{remote_port} to 127.0.0.1:{local_udp_port}"
         )
         try:
-            time.sleep(0.5)
             if process.poll() is not None:
                 raise RuntimeError(
                     f"odr-edi2edi stopped with exit code {process.returncode}"
                 )
-            self._run_edi_udp_converter(
-                "127.0.0.1",
-                local_udp_port,
+            self._pump_edi2eti_output(
+                edi2eti_process,
+                host="127.0.0.1",
+                port=local_udp_port,
                 recognized_type="EDI TCP",
             )
         finally:
             self._clear_active_aux_process(process)
+            self._terminate_process(process)
+
+    def _start_edi2eti_process(
+        self,
+        host: str,
+        port: int,
+        *,
+        recognized_type: str,
+        ready_event: threading.Event | None = None,
+    ) -> subprocess.Popen[bytes]:
+        command = [self.toolchain.command("edi2eti"), f"{host}:{port}"]
+        self._set_state(f"Starting edi2eti for {host}:{port}")
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._set_active_process(process)
+        stderr_thread = threading.Thread(
+            target=self._capture_process_logs,
+            args=(process, "edi2eti", "stderr", recognized_type),
+            kwargs={
+                "ready_event": ready_event,
+                "ready_patterns": ("receiving from:",),
+            },
+            name="edi2eti-stderr",
+            daemon=True,
+        )
+        stderr_thread.start()
+        self.logger(f"Started edi2eti to receive {recognized_type} from {host}:{port}")
+        return process
+
+    def _pump_edi2eti_output(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        host: str,
+        port: int,
+        recognized_type: str,
+    ) -> None:
+        self._set_state(f"{recognized_type} stream active via edi2eti from {host}:{port}")
+        try:
+            assert process.stdout is not None
+            while not self._stop_event.is_set():
+                chunk = self._read_process_stdout_chunk(process, timeout=1.0)
+                if chunk:
+                    self._set_recognized_type(recognized_type)
+                    self._broadcast(chunk)
+                    self._add_bytes(len(chunk))
+                    continue
+                if process.poll() is not None:
+                    raise RuntimeError(
+                        f"edi2eti stopped with exit code {process.returncode}"
+                    )
+                self._raise_if_source_stalled()
+        finally:
+            self._clear_active_process(process)
             self._terminate_process(process)
 
     def _capture_process_logs(
@@ -1277,19 +1326,29 @@ class StreamSession:
         prefix: str = "edi2eti",
         stream_name: str = "stderr",
         recognized_type: str = "",
+        ready_event: threading.Event | None = None,
+        ready_patterns: tuple[str, ...] = (),
     ) -> None:
         stream = process.stderr if stream_name == "stderr" else process.stdout
         if stream is None:
+            if ready_event is not None:
+                ready_event.set()
             return
         for raw_line in iter(stream.readline, b""):
             if not raw_line:
                 break
             message = raw_line.decode("utf-8", errors="replace").strip()
             if message:
+                if ready_event is not None and any(
+                    pattern in message for pattern in ready_patterns
+                ):
+                    ready_event.set()
                 if recognized_type and _edi_log_confirms_stream(message):
                     self._set_recognized_type(recognized_type)
                     self._note_source_activity()
                 self.logger(f"{prefix}: {message}")
+        if ready_event is not None:
+            ready_event.set()
 
     def _broadcast(self, chunk: bytes) -> None:
         self._raise_if_tx_chain_stopped()
