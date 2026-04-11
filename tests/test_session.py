@@ -182,11 +182,15 @@ class Eti2ZmqDecodingTests(unittest.TestCase):
         packed = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
 
         combined, decoded, dropped, alignment = _extract_eti_from_zmq_frames([packed])
+        padded_frames = [
+            frame + b"\x55" * (ETI_FRAME_BYTES - len(frame))
+            for frame in frames
+        ]
 
-        self.assertEqual(combined, b"".join(frames))
+        self.assertEqual(combined, b"".join(padded_frames))
         self.assertTrue(decoded)
         self.assertFalse(dropped)
-        self.assertEqual(alignment, short_frame_bytes)
+        self.assertEqual(alignment, ETI_FRAME_BYTES)
 
     def test_valid_eti_stream_requires_sync_words_and_frame_alignment(self) -> None:
         valid_frame = ETI_SYNC0 + b"x" * (ETI_FRAME_BYTES - 4)

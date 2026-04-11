@@ -26,6 +26,7 @@ ZMTP_GREETING_PREFIX = b"\xff\x00\x00\x00\x00\x00\x00\x00\x01\x7f"
 ETI_FRAME_BYTES = 6144
 ETI_SYNC0 = bytes.fromhex("ff073ab6")
 ETI_SYNC1 = bytes.fromhex("fff8c549")
+ETI_FILL_BYTE = 0x55
 ETI2ZMQ_VERSION = 1
 ETI2ZMQ_FRAMES_PER_MESSAGE = 4
 ETI2ZMQ_HEADER_FORMAT = "<I4h"
@@ -374,6 +375,12 @@ def _is_valid_eti_frame(frame: bytes) -> bool:
     return 4 <= len(frame) <= ETI_FRAME_BYTES and frame[:4] in {ETI_SYNC0, ETI_SYNC1}
 
 
+def _normalize_eti_frame_for_relay(frame: bytes) -> bytes:
+    if len(frame) >= ETI_FRAME_BYTES:
+        return frame
+    return frame + bytes([ETI_FILL_BYTE]) * (ETI_FRAME_BYTES - len(frame))
+
+
 def _is_valid_eti_stream(payload: bytes) -> bool:
     if len(payload) == 0:
         return False
@@ -395,17 +402,22 @@ def _extract_eti_from_zmq_frames(
         unpacked_frames = _unpack_eti2zmq_frames(frame)
         if unpacked_frames is not None:
             if all(_is_valid_eti_frame(unpacked_frame) for unpacked_frame in unpacked_frames):
-                chunks.extend(unpacked_frames)
-                frame_sizes = {len(unpacked_frame) for unpacked_frame in unpacked_frames}
+                relay_frames = [
+                    _normalize_eti_frame_for_relay(unpacked_frame)
+                    for unpacked_frame in unpacked_frames
+                ]
+                chunks.extend(relay_frames)
+                frame_sizes = {len(relay_frame) for relay_frame in relay_frames}
                 if len(frame_sizes) == 1:
                     alignment_bytes = next(iter(frame_sizes))
             else:
                 dropped_any = True
             decoded_any = True
         elif _is_valid_eti_stream(frame):
-            chunks.append(frame)
-            if len(frame) <= ETI_FRAME_BYTES:
-                alignment_bytes = len(frame)
+            relay_frame = _normalize_eti_frame_for_relay(frame)
+            chunks.append(relay_frame)
+            if len(relay_frame) <= ETI_FRAME_BYTES:
+                alignment_bytes = len(relay_frame)
         else:
             dropped_any = True
     return b"".join(chunks), decoded_any, dropped_any, alignment_bytes
