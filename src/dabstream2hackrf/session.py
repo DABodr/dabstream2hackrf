@@ -333,6 +333,36 @@ def _extract_eti_from_eti2zmq_payload(payload: bytes) -> bytes | None:
     return b"".join(chunks)
 
 
+def _describe_eti2zmq_payload(payload: bytes) -> str:
+    if len(payload) < ETI2ZMQ_HEADER_SIZE:
+        return f"payload too short ({len(payload)} bytes)"
+    try:
+        version, *frame_lengths = struct.unpack(
+            ETI2ZMQ_HEADER_FORMAT,
+            payload[:ETI2ZMQ_HEADER_SIZE],
+        )
+    except struct.error as exc:
+        return f"header unpack error: {exc}"
+    parts: list[str] = [
+        f"version={version}",
+        f"lengths={frame_lengths}",
+        f"payload={len(payload) - ETI2ZMQ_HEADER_SIZE}",
+    ]
+    offset = ETI2ZMQ_HEADER_SIZE
+    syncs: list[str] = []
+    for length in frame_lengths:
+        if length <= 0:
+            syncs.append("invalid")
+            continue
+        if offset + 4 > len(payload):
+            syncs.append("truncated")
+            continue
+        syncs.append(payload[offset : offset + 4].hex())
+        offset += length
+    parts.append(f"syncs={syncs}")
+    return ", ".join(parts)
+
+
 def _is_valid_eti_frame(frame: bytes) -> bool:
     return len(frame) == ETI_FRAME_BYTES and frame[:4] in {ETI_SYNC0, ETI_SYNC1}
 
@@ -1312,6 +1342,11 @@ class StreamSession:
                     self.logger(
                         "ZeroMQ source emitted invalid ETI payload chunks; they will be skipped."
                     )
+                    if frames:
+                        self.logger(
+                            "ZeroMQ invalid payload details: "
+                            + _describe_eti2zmq_payload(frames[0])
+                        )
                 if not chunk:
                     continue
                 self._set_recognized_type("ETI ZeroMQ")
