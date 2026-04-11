@@ -19,16 +19,11 @@ fi
 
 INSTALL_ROOT="$TARGET_XDG_DATA_HOME/dabstream2hackrf"
 APP_DIR="$INSTALL_ROOT/app"
-BUILD_DIR="$INSTALL_ROOT/build"
-TOOLS_DIR="$INSTALL_ROOT/tools/bin"
 VENV_DIR="$INSTALL_ROOT/venv"
 LAUNCHER_DIR="$TARGET_XDG_BIN_HOME"
 LAUNCHER_PATH="$LAUNCHER_DIR/dabstream2hackrf"
 DESKTOP_DIR="$TARGET_XDG_DATA_HOME/applications"
 DESKTOP_PATH="$DESKTOP_DIR/dabstream2hackrf.desktop"
-
-ETI_TOOLS_REPO="https://github.com/piratfm/eti-tools.git"
-ODR_EDI2EDI_REPO="https://github.com/Opendigitalradio/ODR-EDI2EDI.git"
 
 APT_PACKAGES=(
     ca-certificates
@@ -38,15 +33,6 @@ APT_PACKAGES=(
     python3-gi
     gir1.2-gtk-3.0
     python3-zmq
-    git
-    build-essential
-    cmake
-    autoconf
-    automake
-    libtool
-    pkg-config
-    libzmq3-dev
-    libfec-dev
     odr-dabmod
     hackrf
 )
@@ -61,15 +47,15 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Installe dabstream2hackrf, ses dependances systeme et les outils externes
-necessaires (edi2eti, odr-edi2edi, odr-dabmod, hackrf_transfer).
+Installe dabstream2hackrf et ses dependances systeme
+(odr-dabmod, hackrf_transfer, GTK et Python).
 
 Options:
   --dry-run         Affiche les actions sans rien modifier.
   --skip-apt        N'installe pas les paquets systeme via apt.
-  --skip-tools      Ne reconstruit pas les outils externes.
+  --skip-tools      Option conservee pour compatibilite, sans effet.
   --skip-app        Ne reinstalle pas l'application ni le lanceur.
-  --force-rebuild   Reclone et recompile les outils externes.
+  --force-rebuild   Option conservee pour compatibilite, sans effet.
   -h, --help        Affiche cette aide.
 
 Exemple:
@@ -92,13 +78,6 @@ run() {
     fi
 }
 
-run_shell() {
-    log "+ $*"
-    if [[ "$DRY_RUN" -eq 0 ]]; then
-        bash -lc "$*"
-    fi
-}
-
 require_command() {
     local name="$1"
     if ! command -v "$name" >/dev/null 2>&1; then
@@ -115,24 +94,6 @@ sudo_prefix() {
     printf 'sudo\n'
 }
 
-clone_or_update_repo() {
-    local repo_url="$1"
-    local target_dir="$2"
-
-    if [[ "$FORCE_REBUILD" -eq 1 ]]; then
-        run rm -rf "$target_dir"
-    fi
-
-    if [[ -d "$target_dir/.git" ]]; then
-        run git -C "$target_dir" fetch --tags --prune
-        run git -C "$target_dir" pull --ff-only
-        return
-    fi
-
-    run rm -rf "$target_dir"
-    run git clone "$repo_url" "$target_dir"
-}
-
 install_apt_dependencies() {
     require_command apt-get
     local sudo_cmd
@@ -145,13 +106,6 @@ install_apt_dependencies() {
         run apt-get update
         run apt-get install -y "${APT_PACKAGES[@]}"
     fi
-}
-
-install_file() {
-    local source_path="$1"
-    local target_path="$2"
-    run mkdir -p "$(dirname "$target_path")"
-    run install -m 755 "$source_path" "$target_path"
 }
 
 repair_ownership() {
@@ -175,57 +129,6 @@ copy_application_tree() {
     run cp -a "$ROOT_DIR/README.md" "$APP_DIR/README.md"
 }
 
-build_eti_tools() {
-    local repo_dir="$BUILD_DIR/eti-tools"
-
-    clone_or_update_repo "$ETI_TOOLS_REPO" "$repo_dir"
-    run make -C "$repo_dir" cleanapps
-    run make -C "$repo_dir" \
-        "CFLAGS=-O2 -Wall -I. -DHAVE_ZMQ -DHAVE_FEC" \
-        "LDFLAGS=-lm -lzmq -lfec" \
-        edi2eti
-
-    install_file "$repo_dir/edi2eti" "$TOOLS_DIR/edi2eti"
-}
-
-build_odr_edi2edi() {
-    local repo_dir="$BUILD_DIR/ODR-EDI2EDI"
-    local binary_path=""
-    local jobs="1"
-
-    if command -v nproc >/dev/null 2>&1; then
-        jobs="$(nproc)"
-    fi
-
-    clone_or_update_repo "$ODR_EDI2EDI_REPO" "$repo_dir"
-    run_shell "cd \"$repo_dir\" && ./bootstrap.sh"
-    run_shell "cd \"$repo_dir\" && ./configure"
-    run make -C "$repo_dir" -j"$jobs"
-
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        install_file "$repo_dir/odr-edi2edi" "$TOOLS_DIR/odr-edi2edi"
-        return
-    fi
-
-    for candidate in "$repo_dir/odr-edi2edi" "$repo_dir/src/odr-edi2edi"; do
-        if [[ -x "$candidate" ]]; then
-            binary_path="$candidate"
-            break
-        fi
-    done
-
-    if [[ -z "$binary_path" ]]; then
-        binary_path="$(find "$repo_dir" -maxdepth 3 -type f -name 'odr-edi2edi' -print -quit || true)"
-    fi
-
-    if [[ -z "$binary_path" ]]; then
-        printf "binaire odr-edi2edi introuvable apres compilation dans %s\n" "$repo_dir" >&2
-        exit 1
-    fi
-
-    install_file "$binary_path" "$TOOLS_DIR/odr-edi2edi"
-}
-
 install_python_app() {
     run mkdir -p "$INSTALL_ROOT"
     copy_application_tree
@@ -246,8 +149,6 @@ write_launcher() {
     cat >"$LAUNCHER_PATH" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export DABSTREAM_EDI2ETI="$TOOLS_DIR/edi2eti"
-export DABSTREAM_ODR_EDI2EDI="$TOOLS_DIR/odr-edi2edi"
 export DABSTREAM_ODR_DABMOD="$(command -v odr-dabmod)"
 export DABSTREAM_HACKRF_TRANSFER="$(command -v hackrf_transfer)"
 exec "$VENV_DIR/bin/python" -m dabstream2hackrf "\$@"
@@ -265,7 +166,7 @@ write_desktop_entry() {
 [Desktop Entry]
 Type=Application
 Name=dabstream2hackrf
-Comment=ETI relay and EDI conversion to HackRF One
+Comment=ETI and EDI streams to HackRF One
 Exec=$LAUNCHER_PATH
 Icon=$APP_DIR/src/dabstream2hackrf/assets/logo.svg
 Terminal=false
@@ -305,24 +206,21 @@ main() {
     done
 
     require_command python3
-    if [[ "$SKIP_TOOLS" -eq 0 ]]; then
-        require_command git
-        require_command make
+    if [[ "$SKIP_TOOLS" -eq 1 ]]; then
+        warn "--skip-tools n'a plus d'effet: aucun outil externe n'est compile."
+    fi
+    if [[ "$FORCE_REBUILD" -eq 1 ]]; then
+        warn "--force-rebuild n'a plus d'effet: aucun outil externe n'est compile."
     fi
 
     if [[ -n "${SUDO_USER:-}" ]]; then
         warn "script lance avec sudo, installation cible: $TARGET_USER ($TARGET_HOME)"
     fi
 
-    run mkdir -p "$BUILD_DIR" "$TOOLS_DIR"
+    run mkdir -p "$INSTALL_ROOT"
 
     if [[ "$SKIP_APT" -eq 0 ]]; then
         install_apt_dependencies
-    fi
-
-    if [[ "$SKIP_TOOLS" -eq 0 ]]; then
-        build_eti_tools
-        build_odr_edi2edi
     fi
 
     if [[ "$SKIP_APP" -eq 0 ]]; then
@@ -338,7 +236,6 @@ main() {
     log "Utilisateur cible : $TARGET_USER"
     log "Lanceur : $LAUNCHER_PATH"
     log "Desktop : $DESKTOP_PATH"
-    log "Outils : $TOOLS_DIR"
     log "System tools : odr-dabmod, hackrf_transfer"
 }
 

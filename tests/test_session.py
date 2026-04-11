@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import io
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -26,18 +25,6 @@ from dabstream2hackrf.toolchain import ToolInfo, Toolchain
 
 def make_test_toolchain() -> Toolchain:
     return Toolchain(
-        edi2eti=ToolInfo(
-            name="edi2eti",
-            path="/bin/true",
-            available=True,
-            source="test",
-        ),
-        odr_edi2edi=ToolInfo(
-            name="odr-edi2edi",
-            path="/bin/true",
-            available=True,
-            source="test",
-        ),
         odr_dabmod=ToolInfo(
             name="odr-dabmod",
             path="/bin/true",
@@ -51,40 +38,6 @@ def make_test_toolchain() -> Toolchain:
             source="test",
         ),
     )
-
-
-class FakeProcess:
-    def __init__(self) -> None:
-        self.stdout = io.BytesIO()
-        self.stderr = io.BytesIO()
-        self.returncode = None
-        self.terminated = False
-
-    def poll(self):
-        return self.returncode
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self.returncode = 0
-
-    def wait(self, timeout: float | None = None) -> int:
-        if self.returncode is None:
-            self.returncode = 0
-        return self.returncode
-
-    def kill(self) -> None:
-        self.returncode = -9
-
-
-class DummyThread:
-    def __init__(self, *args, **kwargs) -> None:
-        pass
-
-    def start(self) -> None:
-        pass
-
-    def join(self, timeout: float | None = None) -> None:
-        pass
 
 
 class FakeRelay:
@@ -156,7 +109,7 @@ class HackRfConfigTests(unittest.TestCase):
         self.assertEqual(dab_block_to_frequency_hz("7A"), 188_928_000)
         self.assertEqual(format_frequency_mhz(188_928_000), "188.928 MHz")
 
-    def test_build_dabmod_config_targets_local_tcp_and_fifo(self) -> None:
+    def test_build_dabmod_config_targets_local_tcp_output(self) -> None:
         config_text = build_dabmod_config(
             transport="tcp",
             source="127.0.0.1:18081",
@@ -172,70 +125,37 @@ class HackRfConfigTests(unittest.TestCase):
         self.assertIn("format=s8", config_text)
         self.assertIn("filename=/tmp/ofdm.fifo", config_text)
 
-    def test_build_dabmod_config_supports_fifo_input(self) -> None:
+    def test_build_dabmod_config_supports_direct_edi_input(self) -> None:
         config_text = build_dabmod_config(
-            transport="file",
-            source="/tmp/input.eti.fifo",
+            transport="edi",
+            source="udp://@239.255.0.1:9000",
             gain_mode="var",
             digital_gain=1.0,
             sample_rate=4096000,
             fifo_path="/tmp/ofdm.fifo",
+            edi_max_delay_ms=500,
         )
-        self.assertIn("transport=file", config_text)
-        self.assertIn("source=/tmp/input.eti.fifo", config_text)
+        self.assertIn("transport=edi", config_text)
+        self.assertIn("source=udp://@239.255.0.1:9000", config_text)
+        self.assertIn("edi_max_delay=500", config_text)
 
 
-class EdiTcpBridgeTests(unittest.TestCase):
-    def test_edi_tcp_bridge_starts_local_receiver_before_sender(self) -> None:
+class EdiInputSourceTests(unittest.TestCase):
+    def test_edi_tcp_input_source_uses_native_tcp_uri(self) -> None:
         session = StreamSession(
             SessionConfig(source_mode="edi", source_uri="tcp://edi.example.net:8101"),
             logger=lambda _message: None,
             toolchain=make_test_toolchain(),
         )
-        receiver_process = FakeProcess()
-        sender_process = FakeProcess()
-        steps: list[str] = []
+        self.assertEqual(session._edi_input_source(), "tcp://edi.example.net:8101")
 
-        def fake_start_edi2eti(
-            host: str,
-            port: int,
-            *,
-            recognized_type: str,
-            ready_event=None,
-        ):
-            self.assertEqual(host, "127.0.0.1")
-            self.assertEqual(port, 40123)
-            self.assertEqual(recognized_type, "EDI TCP")
-            steps.append("receiver")
-            if ready_event is not None:
-                ready_event.set()
-            return receiver_process
-
-        def fake_popen(command, **_kwargs):
-            self.assertEqual(command[0], "/bin/true")
-            self.assertIn("edi.example.net:8101", command)
-            self.assertIn("40123", command)
-            steps.append("sender")
-            return sender_process
-
-        def fake_pump(process, *, host: str, port: int, recognized_type: str) -> None:
-            self.assertIs(process, receiver_process)
-            self.assertEqual(host, "127.0.0.1")
-            self.assertEqual(port, 40123)
-            self.assertEqual(recognized_type, "EDI TCP")
-            steps.append("pump")
-
-        session._start_edi2eti_process = MagicMock(side_effect=fake_start_edi2eti)
-        session._pump_edi2eti_output = MagicMock(side_effect=fake_pump)
-        session._ensure_tx_chain_running = MagicMock()
-
-        with patch("dabstream2hackrf.session.allocate_local_udp_port", return_value=40123):
-            with patch("dabstream2hackrf.session.subprocess.Popen", side_effect=fake_popen):
-                with patch("dabstream2hackrf.session.threading.Thread", DummyThread):
-                    session._run_edi_tcp_bridge()
-
-        self.assertEqual(steps, ["receiver", "sender", "pump"])
-        self.assertTrue(sender_process.terminated)
+    def test_edi_udp_multicast_input_source_uses_native_udp_uri(self) -> None:
+        session = StreamSession(
+            SessionConfig(source_mode="edi", source_uri="udp://239.255.0.1:9000"),
+            logger=lambda _message: None,
+            toolchain=make_test_toolchain(),
+        )
+        self.assertEqual(session._edi_input_source(), "udp://@239.255.0.1:9000")
 
 
 class RelayClientWaitTests(unittest.TestCase):

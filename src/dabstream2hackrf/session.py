@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import ipaddress
 import os
-import select
 import socket
 import subprocess
 import tempfile
@@ -14,7 +13,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import BinaryIO, Callable, Optional
+from typing import Callable, Optional
 
 from .toolchain import Toolchain, ToolchainError
 
@@ -248,12 +247,6 @@ def validate_tx_settings(
     )
 
 
-def allocate_local_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _parse_host_port(parsed: urllib.parse.ParseResult, original_uri: str) -> tuple[str, int]:
     if not parsed.hostname or parsed.port is None:
         raise ConfigurationError(f"Invalid address: {original_uri}")
@@ -266,6 +259,17 @@ def _format_host_for_uri(host: str) -> str:
 
 def _build_tcp_source_uri(host: str, port: int) -> str:
     return f"tcp://{_format_host_for_uri(host)}:{port}"
+
+
+def _build_edi_udp_source_uri(host: str, port: int) -> str:
+    formatted_host = _format_host_for_uri(host)
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return f"udp://{formatted_host}:{port}"
+    if ip.is_multicast:
+        return f"udp://@{formatted_host}:{port}"
+    return f"udp://{formatted_host}:{port}"
 
 
 def _guess_edi_scheme(uri: str) -> str:
@@ -283,18 +287,6 @@ def _guess_default_scheme(mode: str, uri: str) -> str:
     if mode == "edi":
         return _guess_edi_scheme(uri)
     return _guess_edi_scheme(uri)
-
-
-def _edi_log_confirms_stream(message: str) -> bool:
-    return any(
-        pattern in message
-        for pattern in (
-            "Initialise next pseq",
-            "EDI AF Packet initial sequence number",
-            "AF Packet initial sequence number",
-            "EDI-AF:",
-        )
-    )
 
 
 def _looks_like_edi_af_packet(chunk: bytes) -> bool:
@@ -601,17 +593,12 @@ class HackRfTxChain:
         self.frequency_hz = dab_block_to_frequency_hz(config.dab_block)
         self._tempdir: Optional[str] = None
         self._fifo_path: Optional[str] = None
-        self._input_fifo_path: Optional[str] = None
         self._dabmod_ini_path: Optional[str] = None
         self._dabmod_process: Optional[subprocess.Popen[bytes]] = None
         self._hackrf_process: Optional[subprocess.Popen[bytes]] = None
         self._dabmod_log_thread: Optional[threading.Thread] = None
         self._hackrf_log_thread: Optional[threading.Thread] = None
         self._stopping = threading.Event()
-
-    @property
-    def input_fifo_path(self) -> str | None:
-        return self._input_fifo_path
 
     def start(self) -> None:
         if self.is_running():
@@ -622,12 +609,6 @@ class HackRfTxChain:
         self._dabmod_ini_path = os.path.join(self._tempdir, "dabmod.ini")
         os.mkfifo(self._fifo_path)
         input_source = self.input_source or f"127.0.0.1:{self.relay_port}"
-        if self.input_transport == "file":
-            self._input_fifo_path = os.path.join(self._tempdir, "eti.fifo")
-            os.mkfifo(self._input_fifo_path)
-            input_source = self._input_fifo_path
-        else:
-            self._input_fifo_path = None
         Path(self._dabmod_ini_path).write_text(
             build_dabmod_config(
                 transport=self.input_transport,
@@ -699,10 +680,7 @@ class HackRfTxChain:
                 f"hackrf_transfer stopped with exit code {self._hackrf_process.returncode}"
             )
 
-        if self.input_transport == "file":
-            assert self._input_fifo_path is not None
-            self.logger(f"Started odr-dabmod on local ETI FIFO {self._input_fifo_path}")
-        elif self.input_transport == "edi":
+        if self.input_transport == "edi":
             self.logger(f"Started odr-dabmod on direct EDI source {input_source}")
         else:
             self.logger(
@@ -726,7 +704,7 @@ class HackRfTxChain:
         if self._dabmod_log_thread is not None:
             self._dabmod_log_thread.join(timeout=1.0)
             self._dabmod_log_thread = None
-        for path in (self._fifo_path, self._input_fifo_path, self._dabmod_ini_path):
+        for path in (self._fifo_path, self._dabmod_ini_path):
             if path is None:
                 continue
             try:
@@ -741,7 +719,6 @@ class HackRfTxChain:
             except OSError:
                 pass
         self._fifo_path = None
-        self._input_fifo_path = None
         self._dabmod_ini_path = None
         self._tempdir = None
 
@@ -867,8 +844,6 @@ class StreamSession:
         try:
             self.toolchain.require("odr-dabmod")
             self.toolchain.require("hackrf_transfer")
-            if self.source_spec.mode == "edi" and self.source_spec.scheme == "udp":
-                self.toolchain.require("edi2eti")
         except ToolchainError as exc:
             raise ConfigurationError(str(exc)) from exc
 
@@ -898,8 +873,6 @@ class StreamSession:
         self._active_socket: Optional[socket.socket] = None
         self._active_zmq_socket = None
         self._active_response = None
-        self._active_process: Optional[subprocess.Popen[bytes]] = None
-        self._active_aux_process: Optional[subprocess.Popen[bytes]] = None
         self._source_attempt_started_at = 0.0
 
     @property
@@ -911,7 +884,6 @@ class StreamSession:
             return
         self._stop_event.clear()
         self._set_recognized_type("")
-        self.relay.start()
         if self.source_spec.mode == "eti":
             self._ensure_tx_chain_running("tcp")
             if self.output_buffer is not None:
@@ -920,19 +892,14 @@ class StreamSession:
                 "HackRF TX ready on "
                 f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
             )
-        elif self.source_spec.mode == "edi" and self.source_spec.scheme == "tcp":
+        elif self.source_spec.mode == "edi":
             self._ensure_tx_chain_running(
                 "edi",
                 input_source=self._edi_input_source(),
             )
-            self._set_recognized_type("EDI TCP")
-            self._note_source_activity()
-            self._set_state(
-                "HackRF TX ready on "
-                f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
+            self._set_recognized_type(
+                "EDI TCP" if self.source_spec.scheme == "tcp" else "EDI UDP"
             )
-        elif self.source_spec.mode == "edi":
-            self._ensure_tx_chain_running("file")
             self._set_state(
                 "HackRF TX ready on "
                 f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
@@ -988,18 +955,13 @@ class StreamSession:
                     else:
                         self._run_eti_http_source()
                 else:
-                    if self.source_spec.scheme == "tcp":
-                        self._run_edi_direct_source(
-                            self._edi_input_source(),
-                            recognized_type="EDI TCP",
-                            display_source=f"{self.source_spec.host}:{self.source_spec.port}",
-                        )
-                    else:
-                        self._run_edi_udp_converter(
-                            self.source_spec.host,
-                            self.source_spec.port,
-                            recognized_type="EDI UDP",
-                        )
+                    self._run_edi_direct_source(
+                        self._edi_input_source(),
+                        recognized_type=(
+                            "EDI TCP" if self.source_spec.scheme == "tcp" else "EDI UDP"
+                        ),
+                        display_source=f"{self.source_spec.host}:{self.source_spec.port}",
+                    )
             except ConfigurationError as exc:
                 self._set_error(str(exc))
                 self._set_state("Configuration error")
@@ -1024,6 +986,8 @@ class StreamSession:
         *,
         input_source: str | None = None,
     ) -> None:
+        if input_transport == "tcp":
+            self.relay.start()
         if (
             self.tx_chain is not None
             and self.tx_chain.is_running()
@@ -1055,7 +1019,9 @@ class StreamSession:
         host = self.source_spec.host
         port = self.source_spec.port
         assert host is not None and port is not None
-        return _build_tcp_source_uri(host, port)
+        if self.source_spec.scheme == "tcp":
+            return _build_tcp_source_uri(host, port)
+        return _build_edi_udp_source_uri(host, port)
 
     def _stop_tx_chain(self) -> None:
         if self.tx_chain is None:
@@ -1301,27 +1267,6 @@ class StreamSession:
         except urllib.error.URLError as exc:
             raise ConnectionError(f"Unable to reach the HTTP source: {exc}") from exc
 
-    def _run_edi_udp_converter(
-        self,
-        host: str | None,
-        port: int | None,
-        *,
-        recognized_type: str,
-    ) -> None:
-        assert host is not None and port is not None
-        self._ensure_tx_chain_running("file")
-        process = self._start_edi2eti_process(
-            host,
-            port,
-            recognized_type=recognized_type,
-        )
-        self._pump_edi2eti_output(
-            process,
-            host=host,
-            port=port,
-            recognized_type=recognized_type,
-        )
-
     def _run_edi_direct_source(
         self,
         source: str,
@@ -1335,162 +1280,8 @@ class StreamSession:
         self._set_state(f"{recognized_type} stream active via odr-dabmod from {display_source}")
         while not self._stop_event.is_set():
             self._raise_if_tx_chain_stopped()
+            self._note_source_activity()
             self._stop_event.wait(1.0)
-
-    def _run_edi_tcp_bridge(self) -> None:
-        remote_host = self.source_spec.host
-        remote_port = self.source_spec.port
-        assert remote_host is not None and remote_port is not None
-        self._ensure_tx_chain_running("file")
-        local_udp_port = allocate_local_udp_port()
-        receiver_ready = threading.Event()
-        edi2eti_process = self._start_edi2eti_process(
-            "127.0.0.1",
-            local_udp_port,
-            recognized_type="EDI TCP",
-            ready_event=receiver_ready,
-        )
-        if not receiver_ready.wait(timeout=1.0) and edi2eti_process.poll() is None:
-            time.sleep(0.5)
-        if edi2eti_process.poll() is not None:
-            raise RuntimeError(
-                f"edi2eti stopped with exit code {edi2eti_process.returncode}"
-            )
-        command = [
-            self.toolchain.command("odr-edi2edi"),
-            "-P",
-            "-c",
-            f"{remote_host}:{remote_port}",
-            "-d",
-            "127.0.0.1",
-            "-p",
-            str(local_udp_port),
-        ]
-        self._set_state(
-            f"Connecting EDI TCP to {remote_host}:{remote_port}, then relaying to local UDP {local_udp_port}"
-        )
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-        )
-        self._set_active_aux_process(process)
-        stdout_thread = threading.Thread(
-            target=self._capture_process_logs,
-            args=(process, "odr-edi2edi", "stdout", "EDI TCP"),
-            name="odr-edi2edi-stdout",
-            daemon=True,
-        )
-        stdout_thread.start()
-        self.logger(
-            f"Started odr-edi2edi to relay EDI TCP {remote_host}:{remote_port} to 127.0.0.1:{local_udp_port}"
-        )
-        try:
-            if process.poll() is not None:
-                raise RuntimeError(
-                    f"odr-edi2edi stopped with exit code {process.returncode}"
-                )
-            self._pump_edi2eti_output(
-                edi2eti_process,
-                host="127.0.0.1",
-                port=local_udp_port,
-                recognized_type="EDI TCP",
-            )
-        finally:
-            self._clear_active_aux_process(process)
-            self._terminate_process(process)
-
-    def _start_edi2eti_process(
-        self,
-        host: str,
-        port: int,
-        *,
-        recognized_type: str,
-        ready_event: threading.Event | None = None,
-    ) -> subprocess.Popen[bytes]:
-        command = [self.toolchain.command("edi2eti"), f"{host}:{port}"]
-        self._set_state(f"Starting edi2eti for {host}:{port}")
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        self._set_active_process(process)
-        stderr_thread = threading.Thread(
-            target=self._capture_process_logs,
-            args=(process, "edi2eti", "stderr", recognized_type),
-            kwargs={
-                "ready_event": ready_event,
-                "ready_patterns": ("receiving from:",),
-            },
-            name="edi2eti-stderr",
-            daemon=True,
-        )
-        stderr_thread.start()
-        self.logger(f"Started edi2eti to receive {recognized_type} from {host}:{port}")
-        return process
-
-    def _pump_edi2eti_output(
-        self,
-        process: subprocess.Popen[bytes],
-        *,
-        host: str,
-        port: int,
-        recognized_type: str,
-    ) -> None:
-        self._set_state(f"{recognized_type} stream active via edi2eti from {host}:{port}")
-        if self.tx_chain is None or self.tx_chain.input_fifo_path is None:
-            raise RuntimeError("The local ETI FIFO is not available.")
-        try:
-            assert process.stdout is not None
-            with open(self.tx_chain.input_fifo_path, "wb", buffering=0) as fifo:
-                while not self._stop_event.is_set():
-                    chunk = self._read_process_stdout_chunk(process, timeout=1.0)
-                    if chunk:
-                        self._set_recognized_type(recognized_type)
-                        fifo.write(chunk)
-                        self._add_bytes(len(chunk))
-                        continue
-                    if process.poll() is not None:
-                        raise RuntimeError(
-                            f"edi2eti stopped with exit code {process.returncode}"
-                        )
-                    self._raise_if_source_stalled()
-        finally:
-            self._clear_active_process(process)
-            self._terminate_process(process)
-
-    def _capture_process_logs(
-        self,
-        process: subprocess.Popen[bytes],
-        prefix: str = "edi2eti",
-        stream_name: str = "stderr",
-        recognized_type: str = "",
-        ready_event: threading.Event | None = None,
-        ready_patterns: tuple[str, ...] = (),
-    ) -> None:
-        stream = process.stderr if stream_name == "stderr" else process.stdout
-        if stream is None:
-            if ready_event is not None:
-                ready_event.set()
-            return
-        for raw_line in iter(stream.readline, b""):
-            if not raw_line:
-                break
-            message = raw_line.decode("utf-8", errors="replace").strip()
-            if message:
-                if ready_event is not None and any(
-                    pattern in message for pattern in ready_patterns
-                ):
-                    ready_event.set()
-                if recognized_type and _edi_log_confirms_stream(message):
-                    self._set_recognized_type(recognized_type)
-                    self._note_source_activity()
-                self.logger(f"{prefix}: {message}")
-        if ready_event is not None:
-            ready_event.set()
 
     def _broadcast(self, chunk: bytes) -> None:
         self._raise_if_tx_chain_stopped()
@@ -1584,36 +1375,14 @@ class StreamSession:
             if self._active_zmq_socket is socket_in:
                 self._active_zmq_socket = None
 
-    def _set_active_process(self, process: subprocess.Popen[bytes]) -> None:
-        with self._resource_lock:
-            self._active_process = process
-
-    def _clear_active_process(self, process: subprocess.Popen[bytes]) -> None:
-        with self._resource_lock:
-            if self._active_process is process:
-                self._active_process = None
-
-    def _set_active_aux_process(self, process: subprocess.Popen[bytes]) -> None:
-        with self._resource_lock:
-            self._active_aux_process = process
-
-    def _clear_active_aux_process(self, process: subprocess.Popen[bytes]) -> None:
-        with self._resource_lock:
-            if self._active_aux_process is process:
-                self._active_aux_process = None
-
     def _close_active_resources(self) -> None:
         with self._resource_lock:
             sock = self._active_socket
             zmq_socket = self._active_zmq_socket
             response = self._active_response
-            process = self._active_process
-            aux_process = self._active_aux_process
             self._active_socket = None
             self._active_zmq_socket = None
             self._active_response = None
-            self._active_process = None
-            self._active_aux_process = None
         if response is not None:
             try:
                 response.close()
@@ -1626,19 +1395,6 @@ class StreamSession:
                 pass
         if zmq_socket is not None:
             pass
-        if process is not None:
-            self._terminate_process(process)
-        if aux_process is not None:
-            self._terminate_process(aux_process)
-
-    def _terminate_process(self, process: subprocess.Popen[bytes]) -> None:
-        if process.poll() is not None:
-            return
-        process.terminate()
-        try:
-            process.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            process.kill()
 
     def _recv_first_chunk(self, sock: socket.socket) -> bytes:
         while not self._stop_event.is_set():
@@ -1651,15 +1407,3 @@ class StreamSession:
                 raise ConnectionError("The TCP source closed the connection.")
             return chunk
         raise ConnectionError("Source read interrupted.")
-
-    def _read_process_stdout_chunk(
-        self,
-        process: subprocess.Popen[bytes],
-        *,
-        timeout: float,
-    ) -> bytes:
-        assert process.stdout is not None
-        ready, _writable, _errors = select.select([process.stdout], [], [], timeout)
-        if not ready:
-            return b""
-        return process.stdout.read(CHUNK_SIZE)

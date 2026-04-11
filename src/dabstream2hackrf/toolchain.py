@@ -10,8 +10,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = Path(__file__).resolve().parent
 
 TOOL_ENV_VARS = {
-    "edi2eti": "DABSTREAM_EDI2ETI",
-    "odr-edi2edi": "DABSTREAM_ODR_EDI2EDI",
     "odr-dabmod": "DABSTREAM_ODR_DABMOD",
     "hackrf_transfer": "DABSTREAM_HACKRF_TRANSFER",
 }
@@ -26,16 +24,10 @@ def _bundled_dirs() -> list[Path]:
 
 @dataclass(frozen=True)
 class ToolOverrideConfig:
-    edi2eti_path: str = ""
-    odr_edi2edi_path: str = ""
     odr_dabmod_path: str = ""
     hackrf_transfer_path: str = ""
 
     def override_for(self, tool_name: str) -> str:
-        if tool_name == "edi2eti":
-            return self.edi2eti_path
-        if tool_name == "odr-edi2edi":
-            return self.odr_edi2edi_path
         if tool_name == "odr-dabmod":
             return self.odr_dabmod_path
         if tool_name == "hackrf_transfer":
@@ -64,8 +56,6 @@ class ToolchainError(RuntimeError):
 
 @dataclass(frozen=True)
 class Toolchain:
-    edi2eti: ToolInfo
-    odr_edi2edi: ToolInfo
     odr_dabmod: ToolInfo
     hackrf_transfer: ToolInfo
 
@@ -73,11 +63,6 @@ class Toolchain:
     def discover(cls, overrides: ToolOverrideConfig | None = None) -> "Toolchain":
         overrides = overrides or ToolOverrideConfig()
         return cls(
-            edi2eti=_resolve_tool("edi2eti", overrides.override_for("edi2eti")),
-            odr_edi2edi=_resolve_tool(
-                "odr-edi2edi",
-                overrides.override_for("odr-edi2edi"),
-            ),
             odr_dabmod=_resolve_tool(
                 "odr-dabmod",
                 overrides.override_for("odr-dabmod"),
@@ -89,10 +74,6 @@ class Toolchain:
         )
 
     def info_for(self, tool_name: str) -> ToolInfo:
-        if tool_name == "edi2eti":
-            return self.edi2eti
-        if tool_name == "odr-edi2edi":
-            return self.odr_edi2edi
         if tool_name == "odr-dabmod":
             return self.odr_dabmod
         if tool_name == "hackrf_transfer":

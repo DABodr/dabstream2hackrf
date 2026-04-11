@@ -6,8 +6,8 @@ This project is a sister application to `dabstream2easydab`, but instead of
 publishing ETI for an EasyDAB receiver it drives a local RF transmission chain:
 
 - network source input with automatic type detection
-- optional `EDI TCP -> odr-edi2edi -> edi2eti` conversion
-- local ETI relay to `odr-dabmod`
+- direct `odr-dabmod` input for native EDI sources
+- local ETI relay to `odr-dabmod` for ETI sources
 - OFDM output piped to `hackrf_transfer`
 
 ## Current V1 Scope
@@ -34,8 +34,6 @@ publishing ETI for an EasyDAB receiver it drives a local RF transmission chain:
 
 The application relies on these external tools:
 
-- `edi2eti`
-- `odr-edi2edi`
 - `odr-dabmod`
 - `hackrf_transfer`
 
@@ -43,11 +41,9 @@ Tool lookup order:
 
 1. explicit path set in the interface
 2. environment variables
-   - `DABSTREAM_EDI2ETI`
-   - `DABSTREAM_ODR_EDI2EDI`
    - `DABSTREAM_ODR_DABMOD`
    - `DABSTREAM_HACKRF_TRANSFER`
-3. bundled binaries in `tools/bin`
+3. bundled binaries in `tools/bin` or `src/dabstream2hackrf/_tools/bin`
 4. system `PATH`
 
 ## Installation
@@ -62,7 +58,6 @@ The installer:
 
 - installs GTK and Python runtime dependencies
 - installs `odr-dabmod` and `hackrf_transfer` from Debian packages
-- builds `edi2eti` and `odr-edi2edi`
 - installs the application into `~/.local/share/dabstream2hackrf`
 - creates a launcher at `~/.local/bin/dabstream2hackrf`
 - creates a desktop entry in the local applications menu
@@ -104,12 +99,12 @@ dabstream2hackrf
 5. Choose `Normal` or `Stabilized`.
 6. Click `Connect`.
 
-The app then forwards ETI to a local `odr-dabmod` instance and starts
-`hackrf_transfer` for RF transmission.
+The app then starts `odr-dabmod` and `hackrf_transfer` for RF transmission.
+ETI sources are relayed locally; EDI sources go directly into `odr-dabmod`.
 
 ## Notes
 
-- `Stabilized` adds a software prebuffer before forwarding ETI to the modulator.
+- `Stabilized` adds a software prebuffer for ETI sources and increases the native EDI input delay in `odr-dabmod`.
 - `ETI ZeroMQ` input support requires `python3-zmq`.
 - The interface displays the detected real source type once data is received.
 - Saved streams are stored in `~/.config/dabstream2hackrf/config.json`.

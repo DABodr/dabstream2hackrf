@@ -44,8 +44,6 @@ DEFAULT_SETTINGS = {
     "sample_rate": 4096000,
     "digital_gain": 1.0,
     "gain_mode": DEFAULT_GAIN_MODE,
-    "edi2eti_path": "",
-    "odr_edi2edi_path": "",
     "odr_dabmod_path": "",
     "hackrf_transfer_path": "",
     "saved_streams": [],
@@ -163,7 +161,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         subtitle = Gtk.Label(
             label=(
-                "ETI relay and EDI -> ETI conversion to a local HackRF One TX chain "
+                "ETI and EDI network sources to a local HackRF One TX chain "
                 "through ODR-DabMod and hackrf_transfer."
             )
         )
@@ -279,9 +277,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
         status_grid.attach(Gtk.Label(label="Current state", xalign=0.0), 0, 0, 1, 1)
         status_grid.attach(self.state_value, 1, 0, 1, 1)
-        status_grid.attach(Gtk.Label(label="odr-dabmod clients", xalign=0.0), 0, 1, 1, 1)
+        status_grid.attach(Gtk.Label(label="Local relay clients", xalign=0.0), 0, 1, 1, 1)
         status_grid.attach(self.clients_value, 1, 1, 1, 1)
-        status_grid.attach(Gtk.Label(label="Received ETI bytes", xalign=0.0), 0, 2, 1, 1)
+        status_grid.attach(Gtk.Label(label="Relayed bytes", xalign=0.0), 0, 2, 1, 1)
         status_grid.attach(self.bytes_value, 1, 2, 1, 1)
         status_grid.attach(Gtk.Label(label="Recognized type", xalign=0.0), 0, 3, 1, 1)
         status_grid.attach(self.recognized_type_value, 1, 3, 1, 1)
@@ -391,21 +389,11 @@ class MainWindow(Gtk.ApplicationWindow):
         tools_help.set_xalign(0.0)
         tools_grid.attach(tools_help, 0, 0, 2, 1)
 
-        self.edi2eti_path_entry = Gtk.Entry()
-        self.edi2eti_path_entry.connect("changed", self._on_tool_paths_changed)
-        self.odr_edi2edi_path_entry = Gtk.Entry()
-        self.odr_edi2edi_path_entry.connect("changed", self._on_tool_paths_changed)
         self.odr_dabmod_path_entry = Gtk.Entry()
         self.odr_dabmod_path_entry.connect("changed", self._on_tool_paths_changed)
         self.hackrf_transfer_path_entry = Gtk.Entry()
         self.hackrf_transfer_path_entry.connect("changed", self._on_tool_paths_changed)
 
-        self.edi2eti_status = Gtk.Label()
-        self.edi2eti_status.set_xalign(0.0)
-        self.edi2eti_status.set_line_wrap(True)
-        self.odr_edi2edi_status = Gtk.Label()
-        self.odr_edi2edi_status.set_xalign(0.0)
-        self.odr_edi2edi_status.set_line_wrap(True)
         self.odr_dabmod_status = Gtk.Label()
         self.odr_dabmod_status.set_xalign(0.0)
         self.odr_dabmod_status.set_line_wrap(True)
@@ -414,8 +402,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.hackrf_transfer_status.set_line_wrap(True)
 
         tool_rows = [
-            ("edi2eti", self.edi2eti_path_entry, self.edi2eti_status),
-            ("odr-edi2edi", self.odr_edi2edi_path_entry, self.odr_edi2edi_status),
             ("odr-dabmod", self.odr_dabmod_path_entry, self.odr_dabmod_status),
             ("hackrf_transfer", self.hackrf_transfer_path_entry, self.hackrf_transfer_status),
         ]
@@ -485,8 +471,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.sample_rate_spin.set_value(int(settings["sample_rate"]))
         self.digital_gain_spin.set_value(float(settings["digital_gain"]))
         self.gain_mode_combo.set_active_id(str(settings["gain_mode"]))
-        self.edi2eti_path_entry.set_text(str(settings["edi2eti_path"]))
-        self.odr_edi2edi_path_entry.set_text(str(settings["odr_edi2edi_path"]))
         self.odr_dabmod_path_entry.set_text(str(settings["odr_dabmod_path"]))
         self.hackrf_transfer_path_entry.set_text(str(settings["hackrf_transfer_path"]))
         self._load_saved_streams(settings["saved_streams"])
@@ -502,8 +486,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "sample_rate": self.sample_rate_spin.get_value_as_int(),
             "digital_gain": self.digital_gain_spin.get_value(),
             "gain_mode": self.gain_mode_combo.get_active_id() or DEFAULT_GAIN_MODE,
-            "edi2eti_path": self.edi2eti_path_entry.get_text(),
-            "odr_edi2edi_path": self.odr_edi2edi_path_entry.get_text(),
             "odr_dabmod_path": self.odr_dabmod_path_entry.get_text(),
             "hackrf_transfer_path": self.hackrf_transfer_path_entry.get_text(),
             "saved_streams": self._serialize_saved_streams(),
@@ -606,11 +588,11 @@ class MainWindow(Gtk.ApplicationWindow):
         profile = self.output_profile_combo.get_active_id() or "normal"
         if profile == "stabilized":
             self.output_profile_help_label.set_text(
-                "Stabilized adds a software prebuffer and smoother ETI pacing before modulation."
+                "Stabilized increases buffering before modulation. ETI uses a software prebuffer; EDI uses a larger native ODR-DabMod delay."
             )
         else:
             self.output_profile_help_label.set_text(
-                "Normal forwards the ETI stream to ODR-DabMod with the lowest added delay."
+                "Normal keeps the lowest added delay through ODR-DabMod."
             )
 
     def _update_rf_hint(self) -> None:
@@ -625,7 +607,7 @@ class MainWindow(Gtk.ApplicationWindow):
             "Use an appropriate RF chain and respect your local radio regulations."
         )
         if profile == "stabilized":
-            text += " Stabilized mode adds a prebuffer before forwarding ETI to the modulator."
+            text += " Stabilized mode increases buffering to smooth the source before modulation."
         self.rf_hint.set_text(text)
 
     def _on_add_stream_clicked(self, _button) -> None:
@@ -829,8 +811,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.digital_gain_spin.set_sensitive(enabled)
         self.sample_rate_spin.set_sensitive(enabled)
         self.gain_mode_combo.set_sensitive(enabled)
-        self.edi2eti_path_entry.set_sensitive(enabled)
-        self.odr_edi2edi_path_entry.set_sensitive(enabled)
         self.odr_dabmod_path_entry.set_sensitive(enabled)
         self.hackrf_transfer_path_entry.set_sensitive(enabled)
         self._update_saved_stream_actions()
@@ -914,16 +894,12 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _current_tool_overrides(self) -> ToolOverrideConfig:
         return ToolOverrideConfig(
-            edi2eti_path=self.edi2eti_path_entry.get_text().strip(),
-            odr_edi2edi_path=self.odr_edi2edi_path_entry.get_text().strip(),
             odr_dabmod_path=self.odr_dabmod_path_entry.get_text().strip(),
             hackrf_transfer_path=self.hackrf_transfer_path_entry.get_text().strip(),
         )
 
     def _refresh_toolchain_status(self) -> None:
         self._toolchain = Toolchain.discover(self._current_tool_overrides())
-        self._set_tool_status_label(self.edi2eti_status, self._toolchain.edi2eti)
-        self._set_tool_status_label(self.odr_edi2edi_status, self._toolchain.odr_edi2edi)
         self._set_tool_status_label(self.odr_dabmod_status, self._toolchain.odr_dabmod)
         self._set_tool_status_label(
             self.hackrf_transfer_status,
