@@ -87,6 +87,27 @@ class DummyThread:
         pass
 
 
+class FakeRelay:
+    def __init__(self, counts: list[int]) -> None:
+        self._counts = list(counts)
+        self.port = 18081
+
+    def client_count(self) -> int:
+        if len(self._counts) > 1:
+            return self._counts.pop(0)
+        return self._counts[0]
+
+
+class FakeTxChain:
+    def __init__(self, running_values: list[bool]) -> None:
+        self._running_values = list(running_values)
+
+    def is_running(self) -> bool:
+        if len(self._running_values) > 1:
+            return self._running_values.pop(0)
+        return self._running_values[0]
+
+
 class ParseSourceUriTests(unittest.TestCase):
     def test_parse_eti_without_scheme_defaults_to_tcp(self) -> None:
         spec = parse_source_uri("eti", "example.com:9000")
@@ -137,6 +158,7 @@ class HackRfConfigTests(unittest.TestCase):
 
     def test_build_dabmod_config_targets_local_tcp_and_fifo(self) -> None:
         config_text = build_dabmod_config(
+            transport="tcp",
             source="127.0.0.1:18081",
             gain_mode="var",
             digital_gain=1.0,
@@ -149,6 +171,18 @@ class HackRfConfigTests(unittest.TestCase):
         self.assertIn("digital_gain=1.0", config_text)
         self.assertIn("format=s8", config_text)
         self.assertIn("filename=/tmp/ofdm.fifo", config_text)
+
+    def test_build_dabmod_config_supports_fifo_input(self) -> None:
+        config_text = build_dabmod_config(
+            transport="file",
+            source="/tmp/input.eti.fifo",
+            gain_mode="var",
+            digital_gain=1.0,
+            sample_rate=4096000,
+            fifo_path="/tmp/ofdm.fifo",
+        )
+        self.assertIn("transport=file", config_text)
+        self.assertIn("source=/tmp/input.eti.fifo", config_text)
 
 
 class EdiTcpBridgeTests(unittest.TestCase):
@@ -193,6 +227,7 @@ class EdiTcpBridgeTests(unittest.TestCase):
 
         session._start_edi2eti_process = MagicMock(side_effect=fake_start_edi2eti)
         session._pump_edi2eti_output = MagicMock(side_effect=fake_pump)
+        session._ensure_tx_chain_running = MagicMock()
 
         with patch("dabstream2hackrf.session.allocate_local_udp_port", return_value=40123):
             with patch("dabstream2hackrf.session.subprocess.Popen", side_effect=fake_popen):
@@ -201,6 +236,43 @@ class EdiTcpBridgeTests(unittest.TestCase):
 
         self.assertEqual(steps, ["receiver", "sender", "pump"])
         self.assertTrue(sender_process.terminated)
+
+
+class RelayClientWaitTests(unittest.TestCase):
+    def test_wait_for_relay_client_returns_when_modulator_connects(self) -> None:
+        session = StreamSession(
+            SessionConfig(source_mode="eti", source_uri="tcp://eti.example.net:12000"),
+            logger=lambda _message: None,
+            toolchain=make_test_toolchain(),
+            relay_client_timeout=0.5,
+        )
+        session.relay = FakeRelay([0, 0, 1])
+        session.tx_chain = FakeTxChain([True, True, True])
+
+        with patch("dabstream2hackrf.session.time.sleep", lambda _seconds: None):
+            session._wait_for_relay_client()
+
+    def test_wait_for_relay_client_raises_after_timeout(self) -> None:
+        session = StreamSession(
+            SessionConfig(source_mode="eti", source_uri="tcp://eti.example.net:12000"),
+            logger=lambda _message: None,
+            toolchain=make_test_toolchain(),
+            relay_client_timeout=0.2,
+        )
+        session.relay = FakeRelay([0, 0, 0, 0])
+        session.tx_chain = FakeTxChain([True, True, True, True])
+        monotonic_values = iter([0.0, 0.05, 0.10, 0.25])
+
+        with patch("dabstream2hackrf.session.time.sleep", lambda _seconds: None):
+            with patch(
+                "dabstream2hackrf.session.time.monotonic",
+                side_effect=lambda: next(monotonic_values),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "odr-dabmod did not connect to the local ETI relay",
+                ):
+                    session._wait_for_relay_client()
 
 
 if __name__ == "__main__":

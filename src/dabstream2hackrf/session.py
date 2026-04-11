@@ -32,6 +32,7 @@ STABILIZED_LOW_WATERMARK_SECONDS = 1.0
 DEFAULT_SOURCE_IDLE_TIMEOUT = 8.0
 DEFAULT_INITIAL_SOURCE_IDLE_TIMEOUT = 15.0
 HTTP_IO_TIMEOUT_SECONDS = 5.0
+DEFAULT_RELAY_CLIENT_TIMEOUT = 5.0
 
 DAB_BLOCK_FREQUENCIES = {
     "5A": 174_928_000,
@@ -575,20 +576,28 @@ class HackRfTxChain:
         relay_port: int,
         logger: LogCallback,
         toolchain: Toolchain,
+        *,
+        input_transport: str = "tcp",
     ):
         self.config = config
         self.relay_port = relay_port
         self.logger = logger
         self.toolchain = toolchain
+        self.input_transport = input_transport
         self.frequency_hz = dab_block_to_frequency_hz(config.dab_block)
         self._tempdir: Optional[str] = None
         self._fifo_path: Optional[str] = None
+        self._input_fifo_path: Optional[str] = None
         self._dabmod_ini_path: Optional[str] = None
         self._dabmod_process: Optional[subprocess.Popen[bytes]] = None
         self._hackrf_process: Optional[subprocess.Popen[bytes]] = None
         self._dabmod_log_thread: Optional[threading.Thread] = None
         self._hackrf_log_thread: Optional[threading.Thread] = None
         self._stopping = threading.Event()
+
+    @property
+    def input_fifo_path(self) -> str | None:
+        return self._input_fifo_path
 
     def start(self) -> None:
         if self.is_running():
@@ -598,9 +607,17 @@ class HackRfTxChain:
         self._fifo_path = os.path.join(self._tempdir, "ofdm.fifo")
         self._dabmod_ini_path = os.path.join(self._tempdir, "dabmod.ini")
         os.mkfifo(self._fifo_path)
+        input_source = f"127.0.0.1:{self.relay_port}"
+        if self.input_transport == "file":
+            self._input_fifo_path = os.path.join(self._tempdir, "eti.fifo")
+            os.mkfifo(self._input_fifo_path)
+            input_source = self._input_fifo_path
+        else:
+            self._input_fifo_path = None
         Path(self._dabmod_ini_path).write_text(
             build_dabmod_config(
-                source=f"127.0.0.1:{self.relay_port}",
+                transport=self.input_transport,
+                source=input_source,
                 gain_mode=self.config.gain_mode,
                 digital_gain=self.config.digital_gain,
                 sample_rate=self.config.sample_rate,
@@ -667,9 +684,13 @@ class HackRfTxChain:
                 f"hackrf_transfer stopped with exit code {self._hackrf_process.returncode}"
             )
 
-        self.logger(
-            f"Started odr-dabmod on local ETI TCP 127.0.0.1:{self.relay_port}"
-        )
+        if self.input_transport == "file":
+            assert self._input_fifo_path is not None
+            self.logger(f"Started odr-dabmod on local ETI FIFO {self._input_fifo_path}")
+        else:
+            self.logger(
+                f"Started odr-dabmod on local ETI TCP 127.0.0.1:{self.relay_port}"
+            )
         self.logger(
             "Started hackrf_transfer on "
             f"{self.config.dab_block} ({format_frequency_mhz(self.frequency_hz)}) "
@@ -688,7 +709,7 @@ class HackRfTxChain:
         if self._dabmod_log_thread is not None:
             self._dabmod_log_thread.join(timeout=1.0)
             self._dabmod_log_thread = None
-        for path in (self._fifo_path, self._dabmod_ini_path):
+        for path in (self._fifo_path, self._input_fifo_path, self._dabmod_ini_path):
             if path is None:
                 continue
             try:
@@ -703,6 +724,7 @@ class HackRfTxChain:
             except OSError:
                 pass
         self._fifo_path = None
+        self._input_fifo_path = None
         self._dabmod_ini_path = None
         self._tempdir = None
 
@@ -745,6 +767,7 @@ class HackRfTxChain:
 
 def build_dabmod_config(
     *,
+    transport: str,
     source: str,
     gain_mode: str,
     digital_gain: float,
@@ -753,7 +776,7 @@ def build_dabmod_config(
 ) -> str:
     return (
         "[input]\n"
-        "transport=tcp\n"
+        f"transport={transport}\n"
         f"source={source}\n"
         "\n"
         "[modulator]\n"
@@ -785,11 +808,13 @@ class StreamSession:
         reconnect_delay: float = DEFAULT_RECONNECT_DELAY,
         source_idle_timeout: float = DEFAULT_SOURCE_IDLE_TIMEOUT,
         initial_source_idle_timeout: float = DEFAULT_INITIAL_SOURCE_IDLE_TIMEOUT,
+        relay_client_timeout: float = DEFAULT_RELAY_CLIENT_TIMEOUT,
     ):
         self.logger = logger
         self.reconnect_delay = reconnect_delay
         self.source_idle_timeout = source_idle_timeout
         self.initial_source_idle_timeout = initial_source_idle_timeout
+        self.relay_client_timeout = relay_client_timeout
 
         output_profile = validate_output_profile(config.output_profile)
         (
@@ -869,13 +894,22 @@ class StreamSession:
         self._stop_event.clear()
         self._set_recognized_type("")
         self.relay.start()
-        self._ensure_tx_chain_running()
-        if self.output_buffer is not None:
-            self.output_buffer.start()
-        self._set_state(
-            "HackRF TX ready on "
-            f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
-        )
+        if self.source_spec.mode == "eti":
+            self._ensure_tx_chain_running("tcp")
+            if self.output_buffer is not None:
+                self.output_buffer.start()
+            self._set_state(
+                "HackRF TX ready on "
+                f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
+            )
+        elif self.source_spec.mode == "edi":
+            self._ensure_tx_chain_running("file")
+            self._set_state(
+                "HackRF TX ready on "
+                f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
+            )
+        else:
+            self._set_state("Waiting for source detection")
         self._source_thread = threading.Thread(
             target=self._source_loop,
             name="source-loop",
@@ -914,7 +948,6 @@ class StreamSession:
     def _source_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self._ensure_tx_chain_running()
                 self._begin_source_attempt()
                 if self.source_spec.mode == "auto":
                     self._run_auto_tcp_source()
@@ -952,8 +985,14 @@ class StreamSession:
                 self._stop_tx_chain()
                 self._stop_event.wait(self.reconnect_delay)
 
-    def _ensure_tx_chain_running(self) -> None:
-        if self.tx_chain is not None and self.tx_chain.is_running():
+    def _ensure_tx_chain_running(self, input_transport: str) -> None:
+        if (
+            self.tx_chain is not None
+            and self.tx_chain.is_running()
+            and self.tx_chain.input_transport == input_transport
+        ):
+            if input_transport == "tcp":
+                self._wait_for_relay_client()
             return
         self._stop_tx_chain()
         self.tx_chain = HackRfTxChain(
@@ -961,14 +1000,30 @@ class StreamSession:
             self.relay.port,
             self.logger,
             self.toolchain,
+            input_transport=input_transport,
         )
         self.tx_chain.start()
+        if input_transport == "tcp":
+            self._wait_for_relay_client()
 
     def _stop_tx_chain(self) -> None:
         if self.tx_chain is None:
             return
         self.tx_chain.stop()
         self.tx_chain = None
+
+    def _wait_for_relay_client(self) -> None:
+        if self.tx_chain is None:
+            raise RuntimeError("The HackRF transmission chain is not available.")
+        deadline = time.monotonic() + self.relay_client_timeout
+        while self.relay.client_count() <= 0:
+            if not self.tx_chain.is_running():
+                raise RuntimeError("The HackRF transmission chain stopped.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "odr-dabmod did not connect to the local ETI relay."
+                )
+            time.sleep(0.05)
 
     def _begin_source_attempt(self) -> None:
         self._source_attempt_started_at = time.monotonic()
@@ -1006,6 +1061,9 @@ class StreamSession:
         host = self.source_spec.host
         port = self.source_spec.port
         assert host is not None and port is not None
+        self._ensure_tx_chain_running("tcp")
+        if self.output_buffer is not None:
+            self.output_buffer.start()
         self._set_state(f"Connecting ETI TCP to {host}:{port}")
         use_zmq = False
         with socket.create_connection((host, port), timeout=10.0) as sock:
@@ -1071,6 +1129,9 @@ class StreamSession:
                         f"TCP source recognized as an ETI ZeroMQ endpoint on {host}:{port}"
                     )
                 else:
+                    self._ensure_tx_chain_running("tcp")
+                    if self.output_buffer is not None:
+                        self.output_buffer.start()
                     self._set_recognized_type("ETI")
                     self.logger(f"TCP source recognized as ETI on {host}:{port}")
                     self._set_state(f"ETI stream active from {host}:{port}")
@@ -1102,6 +1163,9 @@ class StreamSession:
         host = self.source_spec.host
         port = self.source_spec.port
         assert host is not None and port is not None
+        self._ensure_tx_chain_running("tcp")
+        if self.output_buffer is not None:
+            self.output_buffer.start()
         zmq = _require_zmq_module()
         endpoint = f"tcp://{host}:{port}"
         self._set_state(f"Connecting ETI ZeroMQ to {host}:{port}")
@@ -1148,6 +1212,9 @@ class StreamSession:
     def _run_eti_http_source(self) -> None:
         url = self.source_spec.url
         assert url is not None
+        self._ensure_tx_chain_running("tcp")
+        if self.output_buffer is not None:
+            self.output_buffer.start()
         request = urllib.request.Request(
             url,
             headers={"User-Agent": APP_NAME},
@@ -1187,6 +1254,7 @@ class StreamSession:
         recognized_type: str,
     ) -> None:
         assert host is not None and port is not None
+        self._ensure_tx_chain_running("file")
         process = self._start_edi2eti_process(
             host,
             port,
@@ -1203,6 +1271,7 @@ class StreamSession:
         remote_host = self.source_spec.host
         remote_port = self.source_spec.port
         assert remote_host is not None and remote_port is not None
+        self._ensure_tx_chain_running("file")
         local_udp_port = allocate_local_udp_port()
         receiver_ready = threading.Event()
         edi2eti_process = self._start_edi2eti_process(
@@ -1302,20 +1371,23 @@ class StreamSession:
         recognized_type: str,
     ) -> None:
         self._set_state(f"{recognized_type} stream active via edi2eti from {host}:{port}")
+        if self.tx_chain is None or self.tx_chain.input_fifo_path is None:
+            raise RuntimeError("The local ETI FIFO is not available.")
         try:
             assert process.stdout is not None
-            while not self._stop_event.is_set():
-                chunk = self._read_process_stdout_chunk(process, timeout=1.0)
-                if chunk:
-                    self._set_recognized_type(recognized_type)
-                    self._broadcast(chunk)
-                    self._add_bytes(len(chunk))
-                    continue
-                if process.poll() is not None:
-                    raise RuntimeError(
-                        f"edi2eti stopped with exit code {process.returncode}"
-                    )
-                self._raise_if_source_stalled()
+            with open(self.tx_chain.input_fifo_path, "wb", buffering=0) as fifo:
+                while not self._stop_event.is_set():
+                    chunk = self._read_process_stdout_chunk(process, timeout=1.0)
+                    if chunk:
+                        self._set_recognized_type(recognized_type)
+                        fifo.write(chunk)
+                        self._add_bytes(len(chunk))
+                        continue
+                    if process.poll() is not None:
+                        raise RuntimeError(
+                            f"edi2eti stopped with exit code {process.returncode}"
+                        )
+                    self._raise_if_source_stalled()
         finally:
             self._clear_active_process(process)
             self._terminate_process(process)
