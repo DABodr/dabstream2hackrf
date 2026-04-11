@@ -33,6 +33,8 @@ DEFAULT_SOURCE_IDLE_TIMEOUT = 8.0
 DEFAULT_INITIAL_SOURCE_IDLE_TIMEOUT = 15.0
 HTTP_IO_TIMEOUT_SECONDS = 5.0
 DEFAULT_RELAY_CLIENT_TIMEOUT = 5.0
+DEFAULT_EDI_MAX_DELAY_MS = 240
+STABILIZED_EDI_MAX_DELAY_MS = 500
 
 DAB_BLOCK_FREQUENCIES = {
     "5A": 174_928_000,
@@ -256,6 +258,14 @@ def _parse_host_port(parsed: urllib.parse.ParseResult, original_uri: str) -> tup
     if not parsed.hostname or parsed.port is None:
         raise ConfigurationError(f"Invalid address: {original_uri}")
     return parsed.hostname, parsed.port
+
+
+def _format_host_for_uri(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _build_tcp_source_uri(host: str, port: int) -> str:
+    return f"tcp://{_format_host_for_uri(host)}:{port}"
 
 
 def _guess_edi_scheme(uri: str) -> str:
@@ -578,12 +588,16 @@ class HackRfTxChain:
         toolchain: Toolchain,
         *,
         input_transport: str = "tcp",
+        input_source: str | None = None,
+        edi_max_delay_ms: int = DEFAULT_EDI_MAX_DELAY_MS,
     ):
         self.config = config
         self.relay_port = relay_port
         self.logger = logger
         self.toolchain = toolchain
         self.input_transport = input_transport
+        self.input_source = input_source
+        self.edi_max_delay_ms = edi_max_delay_ms
         self.frequency_hz = dab_block_to_frequency_hz(config.dab_block)
         self._tempdir: Optional[str] = None
         self._fifo_path: Optional[str] = None
@@ -607,7 +621,7 @@ class HackRfTxChain:
         self._fifo_path = os.path.join(self._tempdir, "ofdm.fifo")
         self._dabmod_ini_path = os.path.join(self._tempdir, "dabmod.ini")
         os.mkfifo(self._fifo_path)
-        input_source = f"127.0.0.1:{self.relay_port}"
+        input_source = self.input_source or f"127.0.0.1:{self.relay_port}"
         if self.input_transport == "file":
             self._input_fifo_path = os.path.join(self._tempdir, "eti.fifo")
             os.mkfifo(self._input_fifo_path)
@@ -622,6 +636,7 @@ class HackRfTxChain:
                 digital_gain=self.config.digital_gain,
                 sample_rate=self.config.sample_rate,
                 fifo_path=self._fifo_path,
+                edi_max_delay_ms=self.edi_max_delay_ms,
             ),
             encoding="utf-8",
         )
@@ -687,6 +702,8 @@ class HackRfTxChain:
         if self.input_transport == "file":
             assert self._input_fifo_path is not None
             self.logger(f"Started odr-dabmod on local ETI FIFO {self._input_fifo_path}")
+        elif self.input_transport == "edi":
+            self.logger(f"Started odr-dabmod on direct EDI source {input_source}")
         else:
             self.logger(
                 f"Started odr-dabmod on local ETI TCP 127.0.0.1:{self.relay_port}"
@@ -773,12 +790,18 @@ def build_dabmod_config(
     digital_gain: float,
     sample_rate: int,
     fifo_path: str,
+    edi_max_delay_ms: int = DEFAULT_EDI_MAX_DELAY_MS,
 ) -> str:
-    return (
+    input_section = (
         "[input]\n"
         f"transport={transport}\n"
         f"source={source}\n"
-        "\n"
+    )
+    if transport == "edi":
+        input_section += f"edi_max_delay={edi_max_delay_ms}\n"
+    input_section += "\n"
+
+    return input_section + (
         "[modulator]\n"
         f"gainmode={gain_mode}\n"
         "mode=1\n"
@@ -844,13 +867,8 @@ class StreamSession:
         try:
             self.toolchain.require("odr-dabmod")
             self.toolchain.require("hackrf_transfer")
-            if self.source_spec.mode == "edi":
+            if self.source_spec.mode == "edi" and self.source_spec.scheme == "udp":
                 self.toolchain.require("edi2eti")
-                if self.source_spec.scheme == "tcp":
-                    self.toolchain.require("odr-edi2edi")
-            if self.source_spec.mode == "auto" and self.source_spec.scheme == "tcp":
-                self.toolchain.require("edi2eti")
-                self.toolchain.require("odr-edi2edi")
         except ToolchainError as exc:
             raise ConfigurationError(str(exc)) from exc
 
@@ -898,6 +916,17 @@ class StreamSession:
             self._ensure_tx_chain_running("tcp")
             if self.output_buffer is not None:
                 self.output_buffer.start()
+            self._set_state(
+                "HackRF TX ready on "
+                f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
+            )
+        elif self.source_spec.mode == "edi" and self.source_spec.scheme == "tcp":
+            self._ensure_tx_chain_running(
+                "edi",
+                input_source=self._edi_input_source(),
+            )
+            self._set_recognized_type("EDI TCP")
+            self._note_source_activity()
             self._set_state(
                 "HackRF TX ready on "
                 f"{self.config.dab_block} ({format_frequency_mhz(self._stats.tx_frequency_hz)})"
@@ -960,7 +989,11 @@ class StreamSession:
                         self._run_eti_http_source()
                 else:
                     if self.source_spec.scheme == "tcp":
-                        self._run_edi_tcp_bridge()
+                        self._run_edi_direct_source(
+                            self._edi_input_source(),
+                            recognized_type="EDI TCP",
+                            display_source=f"{self.source_spec.host}:{self.source_spec.port}",
+                        )
                     else:
                         self._run_edi_udp_converter(
                             self.source_spec.host,
@@ -985,11 +1018,17 @@ class StreamSession:
                 self._stop_tx_chain()
                 self._stop_event.wait(self.reconnect_delay)
 
-    def _ensure_tx_chain_running(self, input_transport: str) -> None:
+    def _ensure_tx_chain_running(
+        self,
+        input_transport: str,
+        *,
+        input_source: str | None = None,
+    ) -> None:
         if (
             self.tx_chain is not None
             and self.tx_chain.is_running()
             and self.tx_chain.input_transport == input_transport
+            and self.tx_chain.input_source == input_source
         ):
             if input_transport == "tcp":
                 self._wait_for_relay_client()
@@ -1001,10 +1040,22 @@ class StreamSession:
             self.logger,
             self.toolchain,
             input_transport=input_transport,
+            input_source=input_source,
+            edi_max_delay_ms=(
+                STABILIZED_EDI_MAX_DELAY_MS
+                if self.config.output_profile == "stabilized"
+                else DEFAULT_EDI_MAX_DELAY_MS
+            ),
         )
         self.tx_chain.start()
         if input_transport == "tcp":
             self._wait_for_relay_client()
+
+    def _edi_input_source(self) -> str:
+        host = self.source_spec.host
+        port = self.source_spec.port
+        assert host is not None and port is not None
+        return _build_tcp_source_uri(host, port)
 
     def _stop_tx_chain(self) -> None:
         if self.tx_chain is None:
@@ -1155,7 +1206,11 @@ class StreamSession:
             self._run_eti_zmq_source()
             return
         if recognized_as_edi:
-            self._run_edi_tcp_bridge()
+            self._run_edi_direct_source(
+                _build_tcp_source_uri(host, port),
+                recognized_type="EDI TCP",
+                display_source=f"{host}:{port}",
+            )
             return
         raise ConnectionError("The TCP stream type could not be determined.")
 
@@ -1266,6 +1321,21 @@ class StreamSession:
             port=port,
             recognized_type=recognized_type,
         )
+
+    def _run_edi_direct_source(
+        self,
+        source: str,
+        *,
+        recognized_type: str,
+        display_source: str,
+    ) -> None:
+        self._ensure_tx_chain_running("edi", input_source=source)
+        self._set_recognized_type(recognized_type)
+        self._note_source_activity()
+        self._set_state(f"{recognized_type} stream active via odr-dabmod from {display_source}")
+        while not self._stop_event.is_set():
+            self._raise_if_tx_chain_stopped()
+            self._stop_event.wait(1.0)
 
     def _run_edi_tcp_bridge(self) -> None:
         remote_host = self.source_spec.host
