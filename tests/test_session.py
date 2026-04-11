@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -17,6 +18,8 @@ from dabstream2hackrf.session import (
     build_dabmod_config,
     dab_block_to_frequency_hz,
     describe_source,
+    _extract_eti_from_eti2zmq_payload,
+    _extract_eti_from_zmq_frames,
     format_frequency_mhz,
     parse_source_uri,
 )
@@ -138,6 +141,27 @@ class HackRfConfigTests(unittest.TestCase):
         self.assertIn("transport=edi", config_text)
         self.assertIn("source=udp://@239.255.0.1:9000", config_text)
         self.assertIn("edi_max_delay=500", config_text)
+
+
+class Eti2ZmqDecodingTests(unittest.TestCase):
+    def test_extract_eti_from_packed_payload(self) -> None:
+        frames = [b"A" * 4, b"BC", b"DEF", b"GHIJ"]
+        payload = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
+
+        self.assertEqual(
+            _extract_eti_from_eti2zmq_payload(payload),
+            b"".join(frames),
+        )
+
+    def test_extract_eti_from_invalid_payload_returns_none(self) -> None:
+        self.assertIsNone(_extract_eti_from_eti2zmq_payload(b"raw-eti"))
+
+    def test_extract_eti_from_zmq_frames_decodes_packed_frame_and_keeps_raw_frames(self) -> None:
+        packed = struct.pack("<I4h", 1, 1, 1, 1, 1) + b"ABCD"
+        combined, decoded = _extract_eti_from_zmq_frames([packed, b"tail"])
+
+        self.assertEqual(combined, b"ABCDtail")
+        self.assertTrue(decoded)
 
 
 class EdiInputSourceTests(unittest.TestCase):

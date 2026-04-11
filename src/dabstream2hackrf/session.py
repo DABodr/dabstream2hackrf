@@ -4,6 +4,7 @@ import errno
 import ipaddress
 import os
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,10 @@ APP_NAME = "dabstream2hackrf"
 DEFAULT_RECONNECT_DELAY = 3.0
 CHUNK_SIZE = 16 * 1024
 ZMTP_GREETING_PREFIX = b"\xff\x00\x00\x00\x00\x00\x00\x00\x01\x7f"
+ETI2ZMQ_VERSION = 1
+ETI2ZMQ_FRAMES_PER_MESSAGE = 4
+ETI2ZMQ_HEADER_FORMAT = "<I4h"
+ETI2ZMQ_HEADER_SIZE = struct.calcsize(ETI2ZMQ_HEADER_FORMAT)
 DEFAULT_OUTPUT_PROFILE = "normal"
 DEFAULT_STABILIZED_RATE_BPS = 288_000
 MIN_STABILIZED_RATE_BPS = 192_000
@@ -295,6 +300,47 @@ def _looks_like_edi_af_packet(chunk: bytes) -> bool:
 
 def _looks_like_zmtp_greeting(chunk: bytes) -> bool:
     return len(chunk) >= len(ZMTP_GREETING_PREFIX) and chunk.startswith(ZMTP_GREETING_PREFIX)
+
+
+def _extract_eti_from_eti2zmq_payload(payload: bytes) -> bytes | None:
+    if len(payload) < ETI2ZMQ_HEADER_SIZE:
+        return None
+    try:
+        version, *frame_lengths = struct.unpack(
+            ETI2ZMQ_HEADER_FORMAT,
+            payload[:ETI2ZMQ_HEADER_SIZE],
+        )
+    except struct.error:
+        return None
+    if version != ETI2ZMQ_VERSION:
+        return None
+    if len(frame_lengths) != ETI2ZMQ_FRAMES_PER_MESSAGE:
+        return None
+    if any(length <= 0 or length > 6144 for length in frame_lengths):
+        return None
+    expected_size = ETI2ZMQ_HEADER_SIZE + sum(frame_lengths)
+    if len(payload) != expected_size:
+        return None
+
+    chunks: list[bytes] = []
+    offset = ETI2ZMQ_HEADER_SIZE
+    for length in frame_lengths:
+        chunks.append(payload[offset : offset + length])
+        offset += length
+    return b"".join(chunks)
+
+
+def _extract_eti_from_zmq_frames(frames: list[bytes]) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    decoded_any = False
+    for frame in frames:
+        decoded = _extract_eti_from_eti2zmq_payload(frame)
+        if decoded is not None:
+            chunks.append(decoded)
+            decoded_any = True
+        else:
+            chunks.append(frame)
+    return b"".join(chunks), decoded_any
 
 
 def _require_zmq_module():
@@ -1196,6 +1242,7 @@ class StreamSession:
         socket_in.setsockopt(zmq.RCVTIMEO, 1000)
         self._set_active_zmq_socket(socket_in)
         warned_multipart = False
+        recognized_eti2zmq_packing = False
         try:
             socket_in.connect(endpoint)
             self.logger(f"Subscribed to ETI ZeroMQ source on zmq+tcp://{host}:{port}")
@@ -1217,7 +1264,12 @@ class StreamSession:
                     self.logger(
                         f"ZeroMQ source delivers {len(frames)} frames per message; they will be concatenated."
                     )
-                chunk = b"".join(frames)
+                chunk, decoded_eti2zmq = _extract_eti_from_zmq_frames(frames)
+                if decoded_eti2zmq and not recognized_eti2zmq_packing:
+                    recognized_eti2zmq_packing = True
+                    self.logger(
+                        "ZeroMQ source uses eti2zmq packing; stripping message headers before relaying ETI."
+                    )
                 if not chunk:
                     continue
                 self._set_recognized_type("ETI ZeroMQ")
