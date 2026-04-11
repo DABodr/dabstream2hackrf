@@ -13,8 +13,10 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from dabstream2hackrf.session import (
+    ETI_FRAME_BYTES,
     SessionConfig,
     StreamSession,
+    _aligned_eti_send_size,
     build_dabmod_config,
     dab_block_to_frequency_hz,
     describe_source,
@@ -162,6 +164,20 @@ class Eti2ZmqDecodingTests(unittest.TestCase):
 
         self.assertEqual(combined, b"ABCDtail")
         self.assertTrue(decoded)
+
+
+class StabilizedOutputTests(unittest.TestCase):
+    def test_aligned_eti_send_size_waits_for_full_frame(self) -> None:
+        self.assertEqual(
+            _aligned_eti_send_size(ETI_FRAME_BYTES * 2, ETI_FRAME_BYTES - 1, 16384),
+            0,
+        )
+
+    def test_aligned_eti_send_size_limits_to_full_frames(self) -> None:
+        self.assertEqual(
+            _aligned_eti_send_size(ETI_FRAME_BYTES * 4, ETI_FRAME_BYTES * 3 + 100, 16384),
+            ETI_FRAME_BYTES * 2,
+        )
 
 
 class EdiInputSourceTests(unittest.TestCase):

@@ -23,6 +23,7 @@ APP_NAME = "dabstream2hackrf"
 DEFAULT_RECONNECT_DELAY = 3.0
 CHUNK_SIZE = 16 * 1024
 ZMTP_GREETING_PREFIX = b"\xff\x00\x00\x00\x00\x00\x00\x00\x01\x7f"
+ETI_FRAME_BYTES = 6144
 ETI2ZMQ_VERSION = 1
 ETI2ZMQ_FRAMES_PER_MESSAGE = 4
 ETI2ZMQ_HEADER_FORMAT = "<I4h"
@@ -343,6 +344,15 @@ def _extract_eti_from_zmq_frames(frames: list[bytes]) -> tuple[bytes, bool]:
     return b"".join(chunks), decoded_any
 
 
+def _aligned_eti_send_size(
+    buffered_bytes: int,
+    allowed_bytes: int,
+    max_chunk_bytes: int,
+) -> int:
+    max_send = min(buffered_bytes, allowed_bytes, max_chunk_bytes)
+    return (max_send // ETI_FRAME_BYTES) * ETI_FRAME_BYTES
+
+
 def _require_zmq_module():
     try:
         import zmq
@@ -592,8 +602,13 @@ class StabilizedOutputBuffer:
                     self._condition.wait(timeout=0.01)
                     continue
 
-                send_size = min(len(self._buffer), allowed_bytes, CHUNK_SIZE)
+                send_size = _aligned_eti_send_size(
+                    len(self._buffer),
+                    allowed_bytes,
+                    CHUNK_SIZE,
+                )
                 if send_size <= 0:
+                    self._condition.wait(timeout=0.01)
                     continue
                 chunk = bytes(self._buffer[:send_size])
                 del self._buffer[:send_size]
