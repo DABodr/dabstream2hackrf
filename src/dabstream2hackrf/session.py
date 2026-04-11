@@ -24,6 +24,8 @@ DEFAULT_RECONNECT_DELAY = 3.0
 CHUNK_SIZE = 16 * 1024
 ZMTP_GREETING_PREFIX = b"\xff\x00\x00\x00\x00\x00\x00\x00\x01\x7f"
 ETI_FRAME_BYTES = 6144
+ETI_SYNC0 = bytes.fromhex("ff073ab6")
+ETI_SYNC1 = bytes.fromhex("fff8c549")
 ETI2ZMQ_VERSION = 1
 ETI2ZMQ_FRAMES_PER_MESSAGE = 4
 ETI2ZMQ_HEADER_FORMAT = "<I4h"
@@ -331,17 +333,36 @@ def _extract_eti_from_eti2zmq_payload(payload: bytes) -> bytes | None:
     return b"".join(chunks)
 
 
-def _extract_eti_from_zmq_frames(frames: list[bytes]) -> tuple[bytes, bool]:
+def _is_valid_eti_frame(frame: bytes) -> bool:
+    return len(frame) == ETI_FRAME_BYTES and frame[:4] in {ETI_SYNC0, ETI_SYNC1}
+
+
+def _is_valid_eti_stream(payload: bytes) -> bool:
+    if len(payload) == 0 or len(payload) % ETI_FRAME_BYTES != 0:
+        return False
+    return all(
+        _is_valid_eti_frame(payload[offset : offset + ETI_FRAME_BYTES])
+        for offset in range(0, len(payload), ETI_FRAME_BYTES)
+    )
+
+
+def _extract_eti_from_zmq_frames(frames: list[bytes]) -> tuple[bytes, bool, bool]:
     chunks: list[bytes] = []
     decoded_any = False
+    dropped_any = False
     for frame in frames:
         decoded = _extract_eti_from_eti2zmq_payload(frame)
         if decoded is not None:
-            chunks.append(decoded)
+            if _is_valid_eti_stream(decoded):
+                chunks.append(decoded)
+            else:
+                dropped_any = True
             decoded_any = True
-        else:
+        elif _is_valid_eti_stream(frame):
             chunks.append(frame)
-    return b"".join(chunks), decoded_any
+        else:
+            dropped_any = True
+    return b"".join(chunks), decoded_any, dropped_any
 
 
 def _aligned_eti_send_size(
@@ -1258,6 +1279,7 @@ class StreamSession:
         self._set_active_zmq_socket(socket_in)
         warned_multipart = False
         recognized_eti2zmq_packing = False
+        warned_invalid_payload = False
         try:
             socket_in.connect(endpoint)
             self.logger(f"Subscribed to ETI ZeroMQ source on zmq+tcp://{host}:{port}")
@@ -1279,11 +1301,16 @@ class StreamSession:
                     self.logger(
                         f"ZeroMQ source delivers {len(frames)} frames per message; they will be concatenated."
                     )
-                chunk, decoded_eti2zmq = _extract_eti_from_zmq_frames(frames)
+                chunk, decoded_eti2zmq, dropped_invalid = _extract_eti_from_zmq_frames(frames)
                 if decoded_eti2zmq and not recognized_eti2zmq_packing:
                     recognized_eti2zmq_packing = True
                     self.logger(
                         "ZeroMQ source uses eti2zmq packing; stripping message headers before relaying ETI."
+                    )
+                if dropped_invalid and not warned_invalid_payload:
+                    warned_invalid_payload = True
+                    self.logger(
+                        "ZeroMQ source emitted invalid ETI payload chunks; they will be skipped."
                     )
                 if not chunk:
                     continue

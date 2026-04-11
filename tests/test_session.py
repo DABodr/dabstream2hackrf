@@ -14,6 +14,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from dabstream2hackrf.session import (
     ETI_FRAME_BYTES,
+    ETI_SYNC0,
     SessionConfig,
     StreamSession,
     _aligned_eti_send_size,
@@ -22,6 +23,7 @@ from dabstream2hackrf.session import (
     describe_source,
     _extract_eti_from_eti2zmq_payload,
     _extract_eti_from_zmq_frames,
+    _is_valid_eti_stream,
     format_frequency_mhz,
     parse_source_uri,
 )
@@ -147,7 +149,7 @@ class HackRfConfigTests(unittest.TestCase):
 
 class Eti2ZmqDecodingTests(unittest.TestCase):
     def test_extract_eti_from_packed_payload(self) -> None:
-        frames = [b"A" * 4, b"BC", b"DEF", b"GHIJ"]
+        frames = [ETI_SYNC0 + bytes([index]) * (ETI_FRAME_BYTES - 4) for index in range(4)]
         payload = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
 
         self.assertEqual(
@@ -158,12 +160,19 @@ class Eti2ZmqDecodingTests(unittest.TestCase):
     def test_extract_eti_from_invalid_payload_returns_none(self) -> None:
         self.assertIsNone(_extract_eti_from_eti2zmq_payload(b"raw-eti"))
 
-    def test_extract_eti_from_zmq_frames_decodes_packed_frame_and_keeps_raw_frames(self) -> None:
-        packed = struct.pack("<I4h", 1, 1, 1, 1, 1) + b"ABCD"
-        combined, decoded = _extract_eti_from_zmq_frames([packed, b"tail"])
+    def test_extract_eti_from_zmq_frames_decodes_packed_frame_and_drops_invalid_frames(self) -> None:
+        frames = [ETI_SYNC0 + bytes([index]) * (ETI_FRAME_BYTES - 4) for index in range(4)]
+        packed = struct.pack("<I4h", 1, *(len(frame) for frame in frames)) + b"".join(frames)
+        combined, decoded, dropped = _extract_eti_from_zmq_frames([packed, b"tail"])
 
-        self.assertEqual(combined, b"ABCDtail")
+        self.assertEqual(combined, b"".join(frames))
         self.assertTrue(decoded)
+        self.assertTrue(dropped)
+
+    def test_valid_eti_stream_requires_sync_words_and_frame_alignment(self) -> None:
+        valid_frame = ETI_SYNC0 + b"x" * (ETI_FRAME_BYTES - 4)
+        self.assertTrue(_is_valid_eti_stream(valid_frame * 2))
+        self.assertFalse(_is_valid_eti_stream(b"broken"))
 
 
 class StabilizedOutputTests(unittest.TestCase):
